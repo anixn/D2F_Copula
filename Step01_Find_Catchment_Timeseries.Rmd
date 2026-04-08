@@ -1,0 +1,175 @@
+---
+title: "Catchment Attributes and Catchment selection"
+author: "Ankit Deshmukh"
+date: "January 19, 2026"
+---
+
+## Find the suitable catchment from 12K+ HYSET catchments.
+```{r}
+library(tidyverse)
+library(data.table) # For faster CSV reading
+
+file_dir <- "E:/Datasets/Caravan_2025/timeseries/"
+folder <- c("camels", "camelsaus", "camelsbr", "camelscl", "camelsgb", "lamah", "hysets")
+xx <- 7
+file_names <- list.files(
+  path = paste0(file_dir, folder[xx]),
+  pattern = "\\.csv$",
+  full.names = TRUE,
+  ignore.case = TRUE
+)
+
+catchment <- gsub(pattern = "E:/Datasets/Caravan_2025/timeseries/hysets/hysets_", replacement = "", file_names)
+catchment <- gsub(pattern = ".csv", replacement = "", catchment)
+
+val_dates <- matrix(nrow = length(file_names), ncol = 6)
+colnames(val_dates) <- c("catchment", "st_date", "en_date", "act_len", "seq_len", "yr_num")
+
+for (ii in seq_along(file_names)) {
+  temp <- fread(file_names[ii], select = c("date", "streamflow"))
+  date <- temp$date
+  data <- temp$streamflow
+  rng <- range(date[!is.na(data)])
+  act_cnt <- length(date[!is.na(data)])
+  rng_len <- length(seq(as.Date(rng[1]), as.Date(rng[2]), by = "day"))
+  val_dates[ii, 1] <- catchment[ii]
+  val_dates[ii, 2:3] <- as.character(rng)
+  val_dates[ii, 4] <- act_cnt
+  val_dates[ii, 5] <- rng_len
+  val_dates[ii, 6] <- sum(table(year(seq(as.Date(rng[1]), as.Date(rng[2]), by = "day"))) > 364)
+
+  if (ii %% 500 == 0) {
+    cat("Processed", ii, "iterations\n")
+  }
+}
+
+View(val_dates)
+write.csv(val_dates, file = paste0(folder[xx], "_streamflow_summary.csv")) # hysets_streamflow_summary.csv
+```
+
+## Process the `hysets.csv` to finalize the catchments
+```{r}
+df <- read_csv("./01_analysis/hysets_streamflow_summary.csv")
+df$st_date <- as.Date(df$st_date)
+df$en_date <- as.Date(df$en_date)
+all_years <- seq(min(year(df$st_date)), max(year(df$en_date)), by = 1)
+
+# Create an empty matrix to store catchment coverage
+coverage_matrix <- matrix(0,
+  nrow = length(all_years), ncol = nrow(df),
+  dimnames = list(all_years, df$catchment)
+)
+
+# Fill the matrix: 1 if catchment has data in that year
+for (i in 1:nrow(df)) {
+  years_covered <- seq(year(df$st_date[i]), year(df$en_date[i]), by = 1)
+  coverage_matrix[as.character(years_covered), i] <- 1
+}
+
+weighted_matrix <- matrix(0, nrow = length(all_years), ncol = length(all_years))
+
+for (i in 1:length(all_years)) {
+  for (j in i:length(all_years)) {
+    window_years <- all_years[i:j]
+    window_coverage <- coverage_matrix[as.character(window_years), , drop = FALSE]
+    catchment_counts <- colSums(window_coverage)
+    n_catchments <- sum(catchment_counts == length(window_years))
+    weighted_matrix[i, j] <- n_catchments * length(window_years)
+  }
+}
+
+max_weighted <- which(weighted_matrix == max(weighted_matrix), arr.ind = TRUE)
+
+if (length(max_weighted) > 0) {
+  for (k in 1:nrow(max_weighted)) {
+    start_year <- all_years[max_weighted[k, 1]]
+    end_year <- all_years[max_weighted[k, 2]]
+    window_years <- start_year:end_year
+
+    window_coverage <- coverage_matrix[as.character(window_years), , drop = FALSE]
+    catchment_counts <- colSums(window_coverage)
+    n_catchments <- sum(catchment_counts == length(window_years))
+
+    included_catchments <- colnames(coverage_matrix)[catchment_counts == length(window_years)]
+
+    cat("\nWindow", k, ":\n")
+    cat("  Years:", start_year, "-", end_year, "(", length(window_years), " years)\n")
+    cat("  Catchments:", n_catchments, "\n")
+    cat("  Weighted score:", n_catchments * length(window_years), "\n")
+
+    if (n_catchments > 0) {
+      cat("  Included catchments (", length(included_catchments), " total):\n    ", sep = "")
+      cat(included_catchments, sep = ", ", fill = TRUE)
+    } else {
+      cat("  No catchments cover this entire window\n")
+    }
+  }
+}
+```
+
+## Find the optimum windows
+```{r}
+cat("\nNumber of catchment:", length(included_catchments), "\n")
+# Optimum windows: 1981 - 2016
+# Years: 1981 - 2016 ( 36  years)
+#  Catchments: 3017
+
+dates_36_yr <- seq(from = as.Date("1981-01-01"), to = as.Date("2016-12-31"), by = "day")
+
+file_names <- list.files(path = "F:/Datasets/Caravan_2025/timeseries/hysets/", pattern = "\\.csv$", full.names = TRUE, ignore.case = TRUE)
+length(file_names)
+
+catchment <- gsub(pattern = "F:/Datasets/Caravan_2025/timeseries/hysets/hysets_", replacement = "", file_names)
+catchment <- gsub(pattern = ".csv", replacement = "", catchment)
+
+##
+small_ids <- included_catchments
+big_ids <- catchment
+
+match_df <- do.call(
+  rbind,
+  lapply(seq_along(small_ids), function(i) {
+    hits <- grep(paste0(small_ids[i], "$"), big_ids)
+    if (length(hits) == 0) {
+      return(NULL)
+    }
+    data.frame(
+      small_id = small_ids[i],
+      small_idx = i,
+      big_id = big_ids[hits],
+      big_idx = hits,
+      stringsAsFactors = FALSE
+    )
+  })
+)
+
+unique_match_df <- match_df[!duplicated(match_df[c("small_id")]), ]
+
+dates_36_yr <- seq(from = as.Date("1981-01-01"), to = as.Date("2016-12-31"), by = "day")
+mat_save <- matrix(nrow = length(dates_36_yr), ncol = nrow(unique_match_df))
+
+for (ii in 1:nrow(unique_match_df)) {
+  temp <- fread(file_names[match_df$big_idx[ii]], select = c("date", "streamflow"))
+  Date <- temp$date
+  Data <- temp$streamflow
+  index <- which(Date == "1981-01-01"):which(Date == "2016-12-31")
+  mat_save[, ii] <- Data[index]
+
+  rm(temp, Date, Data, index)
+
+  if (ii %% 500 == 0) {
+    cat("Processed", ii, "iterations\n")
+  }
+}
+
+mat_q_save <- as.data.frame(mat_save)
+colnames(mat_q_save) <- unique_match_df$small_id
+mat_q_save <- cbind(dates = dates_36_yr, mat_q_save)
+
+## Remove the columns with NA values
+index_no_na <- !is.na(colSums(mat_q_save[, c(-1)]))
+mat_q_save <- mat_q_save[, c(-1)][, index_no_na]
+mat_q_save <- cbind(dates = dates_36_yr, mat_q_save)
+
+save(mat_q_save, unique_match_df, catnames, file = "./02_output/Step01_q_1688_qdf.RData")
+```

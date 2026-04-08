@@ -1,0 +1,949 @@
+---
+title: "Step 6a: Spatial Leave-One-Cluster-Out Cross-Validation (LOCO CV)"
+subtitle: "Validation Approach 1 - Gumbel Copula (Upper-Tail Dependence)"
+author: "Ankit Deshmukh"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    theme: flatly
+    highlight: tango
+    fig_width: 10
+    fig_height: 6
+    dpi: 300
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo       = TRUE,
+  message    = FALSE,
+  warning    = FALSE,
+  fig.width  = 10,
+  fig.height = 6,
+  dpi        = 300,
+  fig.align  = 'center'
+)
+set.seed(12345)
+```
+
+# 1. Overview and Objective
+
+This notebook implements **Validation Approach 1: Spatial Leave-One-Cluster-Out Cross-Validation (LOCO CV)** specifically for the **Gumbel copula**, which exhibits upper-tail dependence suitable for drought-to-flood transitions.
+
+**Key objectives:**
+- Partition HYSETS basins into spatial hexagonal clusters (50 km radius)
+- Iteratively hold out one cluster and predict Gumbel theta using:
+  - **Technique 1:** Robust linear regression on log-transformed attributes
+  - **Technique 2:** Hybrid attribute-copula similarity k-NN (k=5, alpha=0.6)
+- Compute error metrics (RMSE, MAE, R², Bias, Coverage)
+- Generate spatial and diagnostic visualizations
+- Compare performance across regionalization techniques
+
+---
+
+# 2. Load Libraries and Define Helper Functions
+
+```{r load-libraries}
+# Core data manipulation and visualization
+library(tidyverse)
+library(sf)
+library(sp)
+
+# Statistical and machine learning
+library(MASS)
+library(caret)
+library(stats)
+
+# Spatial and mapping
+library(viridis)
+library(patchwork)
+library(ggmap)
+
+# Utilities
+library(here)
+library(readr)
+library(magrittr)
+
+cat("All libraries loaded successfully.\n")
+```
+
+```{r helper-functions}
+
+# ============================================================================
+# Function 1: Compute error metrics and coverage for predictions
+# ============================================================================
+compute_metrics <- function(theta_obs, theta_hat,
+                            lower_ci = NULL, upper_ci = NULL) {
+
+  # Remove NA values
+  valid_idx <- !is.na(theta_obs) & !is.na(theta_hat)
+  theta_obs <- theta_obs[valid_idx]
+  theta_hat <- theta_hat[valid_idx]
+
+  if (length(theta_obs) == 0) {
+    return(tibble(RMSE = NA_real_, MAE = NA_real_, R2 = NA_real_,
+                  Bias = NA_real_, Coverage = NA_real_, N = 0))
+  }
+
+  # Compute residuals
+  e <- theta_hat - theta_obs
+
+  # RMSE, MAE, Bias
+  rmse <- sqrt(mean(e^2, na.rm = TRUE))
+  mae  <- mean(abs(e), na.rm = TRUE)
+  bias <- mean(e, na.rm = TRUE)
+
+  # R^2
+  ss_res <- sum(e^2, na.rm = TRUE)
+  ss_tot <- sum((theta_obs - mean(theta_obs, na.rm = TRUE))^2, na.rm = TRUE)
+  r2 <- 1 - (ss_res / ss_tot)
+
+  # Coverage of 90% prediction intervals
+  if (!is.null(lower_ci) && !is.null(upper_ci)) {
+    lower_ci <- lower_ci[valid_idx]
+    upper_ci <- upper_ci[valid_idx]
+    coverage <- mean(theta_obs >= lower_ci & theta_obs <= upper_ci, na.rm = TRUE)
+  } else {
+    coverage <- NA_real_
+  }
+
+  tibble(
+    RMSE     = rmse,
+    MAE      = mae,
+    R2       = r2,
+    Bias     = bias,
+    Coverage = coverage,
+    N        = length(theta_obs)
+  )
+}
+
+# ============================================================================
+# Function 2: Robust regression fit and predict with uncertainty
+# ============================================================================
+
+fit_predict_robust <- function(train_df, test_df, attr_cols,
+                               theta_col = "theta_obs") {
+
+  # -- 1. Guard: check columns exist
+  if (!all(c(theta_col, attr_cols) %in% names(train_df))) {
+    stop("Missing required columns in training data")
+  }
+
+  # -- 2. Remove near-zero-variance predictors in THIS fold's training data
+  #       This prevents singular design matrices in small clusters
+  col_sd    <- sapply(train_df[, attr_cols, drop = FALSE], sd, na.rm = TRUE)
+  good_cols <- attr_cols[col_sd > 1e-6]
+
+  if (length(good_cols) < 1) {
+    message("  No valid predictors after variance filter -- returning NA")
+    return(list(
+      theta_hat = rep(NA_real_, nrow(test_df)),
+      lower90   = rep(NA_real_, nrow(test_df)),
+      upper90   = rep(NA_real_, nrow(test_df)),
+      model     = NULL
+    ))
+  }
+
+  # -- 3. Build formula using only non-degenerate predictors
+  rhs     <- paste(good_cols, collapse = " + ")
+  formula <- as.formula(paste(theta_col, "~", rhs))
+
+  # -- 4. Fit rlm(); fall back to lm() if still singular
+  model <- tryCatch(
+    MASS::rlm(formula, data = train_df, method = "M", maxit = 100, acc = 1e-4),
+    error = function(e) {
+      message("  rlm() failed (", conditionMessage(e), ") -- falling back to lm()")
+      tryCatch(
+        lm(formula, data = train_df),
+        error = function(e2) {
+          message("  lm() also failed: ", conditionMessage(e2))
+          return(NULL)
+        }
+      )
+    }
+  )
+
+  if (is.null(model)) {
+    return(list(
+      theta_hat = rep(NA_real_, nrow(test_df)),
+      lower90   = rep(NA_real_, nrow(test_df)),
+      upper90   = rep(NA_real_, nrow(test_df)),
+      model     = NULL
+    ))
+  }
+
+  # -- 5. Predict on test set
+  theta_hat <- as.numeric(predict(model, newdata = test_df))
+
+  # -- 6. Prediction SE and 90% CI
+  X_train <- model.matrix(formula, data = train_df)
+  X_test  <- model.matrix(formula, data = test_df)
+
+  XtX_inv <- tryCatch(
+    solve(crossprod(X_train)),
+    error = function(e) {
+      message("  solve() failed -- using pseudo-inverse")
+      MASS::ginv(crossprod(X_train))    # robust pseudo-inverse fallback
+    }
+  )
+
+  sigma_hat <- sqrt(sum(resid(model)^2) / max(1, nrow(train_df) - ncol(X_train)))
+  lev       <- rowSums((X_test %*% XtX_inv) * X_test)
+  se_pred   <- sigma_hat * sqrt(1 + lev)
+
+  z_crit  <- 1.645
+  list(
+    theta_hat = theta_hat,
+    lower90   = theta_hat - z_crit * se_pred,
+    upper90   = theta_hat + z_crit * se_pred,
+    model     = model
+  )
+}
+
+# ============================================================================
+# Function 3: Hybrid attribute-copula k-NN prediction
+# ============================================================================
+predict_knn_hybrid <- function(train_df, test_df,
+                               attr_cols,
+                               tau_col   = "tau_obs",
+                               theta_col = "theta_obs",
+                               k         = 5,
+                               alpha     = 0.6,
+                               attr_weights = NULL) {
+
+  # Validation
+  if (!all(c(theta_col, tau_col, attr_cols) %in% names(train_df))) {
+    stop("Missing required columns in training data")
+  }
+
+  if (!all(attr_cols %in% names(test_df))) {
+    stop("Missing required columns in test data")
+  }
+
+  # Extract log-attribute matrices
+  train_attr <- train_df %>%
+    dplyr::select(all_of(attr_cols)) %>%
+    as.matrix()
+
+  test_attr <- test_df %>%
+    dplyr::select(all_of(attr_cols)) %>%
+    as.matrix()
+
+  # Set equal weights if not provided
+  if (is.null(attr_weights)) {
+    attr_weights <- rep(1, length(attr_cols))
+  }
+
+  if (length(attr_weights) != length(attr_cols)) {
+    stop("Number of weights must match number of attributes")
+  }
+
+  # Compute standardization factors from training data
+  attr_sds <- apply(train_attr, 2, sd, na.rm = TRUE)
+  attr_sds[attr_sds == 0] <- 1  # Avoid division by zero
+
+  # Empirical CDF of tau for copula-based distance
+  F_tau <- ecdf(train_df[[tau_col]])
+
+  # Loop over test basins
+  pred_list <- vector("list", nrow(test_df))
+
+  for (j in seq_len(nrow(test_df))) {
+
+    test_row <- test_attr[j, ]
+
+    # Attribute-based distance (standardized Euclidean in log space)
+    diff_mat <- sweep(train_attr, 2, test_row, "-")
+    diff_std <- sweep(diff_mat, 2, attr_sds, "/")
+    w_sq <- sweep(diff_std^2, 2, attr_weights, "*")
+    d_attr <- sqrt(rowSums(w_sq, na.rm = TRUE))
+
+    # Copula-based distance (difference in empirical tau CDF values)
+    tau_u <- test_df[[tau_col]][j]
+    if (is.na(tau_u)) {
+      pred_list[[j]] <- tibble(
+        theta_hat = NA_real_,
+        lower90   = NA_real_,
+        upper90   = NA_real_
+      )
+      next
+    }
+
+    d_copula <- abs(F_tau(tau_u) - F_tau(train_df[[tau_col]]))
+
+    # Combined distance
+    d_combined <- sqrt(alpha * d_attr^2 + (1 - alpha) * d_copula^2)
+
+    # Find k nearest neighbors
+    k_use <- min(k, length(d_combined))
+    idx_nn <- order(d_combined)[1:k_use]
+    d_nn <- d_combined[idx_nn]
+    theta_nn <- train_df[[theta_col]][idx_nn]
+
+    # Inverse-squared weights
+    w_nn <- 1 / (d_nn^2 + 1e-8)
+    w_nn <- w_nn / sum(w_nn)
+
+    # Weighted average prediction
+    theta_hat <- sum(w_nn * theta_nn)
+
+    # Weighted spread for uncertainty
+    sd_hat <- sqrt(sum(w_nn * (theta_nn - theta_hat)^2))
+
+    z_crit <- 1.645
+
+    pred_list[[j]] <- tibble(
+      theta_hat = theta_hat,
+      lower90   = theta_hat - z_crit * sd_hat,
+      upper90   = theta_hat + z_crit * sd_hat
+    )
+  }
+
+  bind_rows(pred_list)
+}
+
+cat("All helper functions defined successfully.\n")
+```
+
+
+# 3. Data Loading and Preparation
+
+```{r load-data}
+
+# Paths (adjust as needed for your system)
+path_d2f       <- "./02_output/Step02_D2F_suitable.csv"
+path_attrs     <- "./02_output/Step03_selected_attibute_catbased.csv"
+path_hysets    <- "./01_analysis/HYSETS_Attributes_Caravan.csv"
+
+# Check if files exist
+files_check <- c(
+  "D2F data"      = file.exists(path_d2f),
+  "Attributes"    = file.exists(path_attrs),
+  "HYSETS coords" = file.exists(path_hysets)
+)
+
+# Load D2F data
+d2f_data <- read_csv(path_d2f, show_col_types = FALSE) %>%
+  janitor::clean_names()
+
+cat("\nD2F data loaded:", nrow(d2f_data), "records\n")
+cat("D2F columns:", names(d2f_data), "\n")
+
+# Rename to standard format
+d2f_data <- d2f_data %>%
+  rename_with(
+    ~ case_when(
+      . == "basin_id"       ~ "basin_id",
+      . == "thetagumbel"    ~ "theta_gumbel",
+      . == "tau"            ~ "kendall_tau",
+      . == "nd2fpairs"      ~ "n_transitions",
+      . == "basin_id"       ~ "basin_id",
+      TRUE ~ .
+    )
+  )
+
+# Load catchment attributes
+catchment_attrs <- read_csv(path_attrs, show_col_types = FALSE) %>%
+  janitor::clean_names()
+
+cat("\nCatchment attributes loaded:", nrow(catchment_attrs), "records\n")
+
+# Standardize gauge_id format
+catchment_attrs <- catchment_attrs %>%
+  mutate(
+    gauge_id = tolower(gauge_id),
+    gauge_id = gsub("hysets_", "", gauge_id),
+    gauge_id = as.character(gauge_id)
+  )
+
+d2f_data <- d2f_data %>%
+  mutate(
+    gauge_id = tolower(basin_id),
+    gauge_id = gsub("hysets_", "", gauge_id),
+    gauge_id = as.character(gauge_id)
+  )
+
+# Load spatial coordinates
+hysets_coords <- read_csv(path_hysets, show_col_types = FALSE) %>%
+  janitor::clean_names()
+
+hysets_coords <- hysets_coords %>%
+  mutate(
+    gauge_id = tolower(gauge_id),
+    gauge_id = gsub("hysets_", "", gauge_id),
+    gauge_id = as.character(gauge_id)
+  ) %>%
+  dplyr::select(gauge_id, gauge_lat, gauge_lon, area)
+
+cat("\nSpatial coordinates loaded:", nrow(hysets_coords), "records\n")
+
+# Merge data
+regression_data <- d2f_data %>%
+  inner_join(catchment_attrs, by = "gauge_id", suffix = c("", ".attrs")) %>%
+  inner_join(hysets_coords, by = "gauge_id")
+
+cat("\nMerged data:", nrow(regression_data), "records\n")
+```
+
+```{r log-transform}
+
+# Define raw attribute names (adjust to match your actual column names)
+attr_raw <- c(
+  "area", "area_fraction_used_for_aggregation", "p_mean",
+  "high_prec_dur", "high_prec_freq", "pet_mm_s07", "aet_mm_s02",
+  "aridity_era5_land", "seasonality_fao_pm", "cmi_ix_s08",
+  "run_mm_syr", "gwt_cm_sav", "sgr_dk_sav", "slt_pc_sav",
+  "cly_pc_sav", "soc_th_sav", "ero_kh_sav", "ppd_pk_sav",
+  "for_pc_sse", "crp_pc_sse", "pst_pc_sse", "lka_pc_sse",
+  "pnv_cl_smj", "glc_cl_smj", "fec_cl_smj", "fmh_cl_smj",
+  "tbi_cl_smj", "hdi_ix_sav", "gdp_ud_sav"
+)
+
+# Check which attributes exist
+existing_attrs <- intersect(tolower(names(regression_data)), tolower(attr_raw))
+cat("Using", length(existing_attrs), "log-transformed attributes\n")
+
+# Create log-transformed versions
+regression_data_log <- regression_data %>%
+  mutate(across(
+    all_of(existing_attrs),
+    .fns = list(ln = ~ log(pmax(., 0.01))),
+    .names = "{.col}_ln"
+  ))
+
+# Create analysis dataset
+analysis_data <- regression_data_log %>%
+  dplyr::select(
+    basin_id, gauge_id,
+    theta_gumbel,
+    kendall_tau,
+    gauge_lat, gauge_lon,
+    ends_with("_ln")
+  ) %>%
+  drop_na()
+
+cat("\nAnalysis dataset:", nrow(analysis_data), "basins\n")
+cat("Response variable theta_gumbel summary:\n")
+print(summary(analysis_data$theta_gumbel))
+
+# Extract attribute column names
+attr_cols <- grep("_ln$", names(analysis_data), value = TRUE)
+cat("\nLog-attribute columns:", length(attr_cols), "\n")
+cat("First 5:", attr_cols[1:5], "\n")
+```
+
+---
+
+# 4. Spatial Clustering
+
+```{r spatial-clustering}
+
+# Convert to SF
+basins_sf <- analysis_data %>%
+  st_as_sf(coords = c("gauge_lon", "gauge_lat"), crs = 4326) %>%
+  st_transform(crs = 3347)  # Canada Albers Equal Area
+
+cat("Created SF object with", nrow(basins_sf), "basins\n")
+
+# Create hexagonal grid (50 km cells)
+bb <- st_bbox(basins_sf)
+bb_poly <- st_as_sfc(bb)
+
+# Cellsize in meters (50 km)
+cellsize_m <- 300000
+
+hex_grid <- st_make_grid(
+  bb_poly,
+  cellsize = cellsize_m,
+  square   = FALSE
+) %>%
+  st_sf(cluster_id = seq_len(length(.)))
+
+cat("Created hexagonal grid with", nrow(hex_grid), "cells\n")
+
+# Assign basins to clusters
+basins_sf <- st_join(basins_sf, hex_grid, join = st_within)
+basins_sf <- basins_sf %>%
+  filter(!is.na(cluster_id))
+
+cat("Assigned", nrow(basins_sf), "basins to clusters\n")
+
+# Cluster summary
+cluster_summary <- basins_sf %>%
+  st_drop_geometry() %>%
+  group_by(cluster_id) %>%
+  summarise(
+    n_basins = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(n_basins))
+
+cat("\nCluster size statistics:\n")
+print(summary(cluster_summary$n_basins))
+cat("\nCluster distribution:\n")
+print(head(cluster_summary, 10))
+```
+
+```{r map-clusters, fig.width=10, fig.height=7}
+
+# Map of spatial clusters
+ggplot() +
+  geom_sf(data = hex_grid, fill = NA, color = "grey70", linewidth = 0.3) +
+  geom_sf(data = basins_sf,
+          aes(color = as.factor(cluster_id)),
+          size = 2.5,
+          alpha = 0.7) +
+  theme_minimal() +
+  theme(
+    legend.position = "none",
+    panel.grid = element_line(color = "grey90"),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 0.5)
+  ) +
+  labs(
+    title = "Spatial Hexagonal Clusters for LOCO CV",
+    subtitle = "Gumbel Copula Regionalization - 50 km radius clusters",
+    x = "Longitude", y = "Latitude"
+  )
+
+ggsave("./02_output/Step6_output/06a_Map_HexClusters_Gumbel.png",
+       width = 10, height = 7, dpi = 300)
+
+cat("Cluster map saved.\n")
+```
+
+---
+
+# 5. Spatial LOCO Cross-Validation
+
+```{r prepare-loco-data}
+
+# Prepare data for LOCO
+basins_loco <- basins_sf %>%
+  st_drop_geometry() %>%
+  dplyr::select(
+    basin_id, gauge_id, cluster_id,
+    theta_gumbel, kendall_tau,
+    all_of(attr_cols)
+  ) %>%
+  drop_na(theta_gumbel, kendall_tau) %>%
+  rename(theta_obs = theta_gumbel, tau_obs = kendall_tau)
+
+cat("LOCO dataset:", nrow(basins_loco), "basins across",
+    length(unique(basins_loco$cluster_id)), "clusters\n")
+
+# Filter clusters with sufficient data
+valid_clusters <- basins_loco %>%
+  group_by(cluster_id) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  filter(n >= 3) %>%
+  pull(cluster_id)
+
+basins_loco <- basins_loco %>%
+  filter(cluster_id %in% valid_clusters)
+
+cat("Using", length(unique(basins_loco$cluster_id)), "clusters with >= 3 basins\n")
+```
+
+```{r execute-loco-cv}
+
+# Initialize storage
+predictions_loco  <- list()
+metrics_cluster   <- list()
+metrics_method    <- list()
+
+# Get unique clusters
+unique_clusters <- sort(unique(basins_loco$cluster_id))
+
+cat("\n=== Starting Spatial LOCO CV ===\n")
+
+for (cid in unique_clusters) {
+
+  cat("Processing cluster", cid, "...")
+
+  # Split data
+  train_idx <- basins_loco$cluster_id != cid
+  test_idx  <- basins_loco$cluster_id == cid
+
+  train <- basins_loco[train_idx, ]
+  test  <- basins_loco[test_idx, ]
+
+  # Minimum size checks
+  if (nrow(test) < 2 || nrow(train) < 10) {
+    cat(" SKIP (insufficient data)\n")
+    next
+  }
+
+  # ======== TECHNIQUE 1: Robust Regression ========
+  reg_result <- fit_predict_robust(
+    train_df   = train,
+    test_df    = test,
+    attr_cols  = attr_cols,
+    theta_col  = "theta_obs"
+  )
+
+  reg_df <- test %>%
+    mutate(
+      method     = "Robust_Regression",
+      theta_hat  = reg_result$theta_hat,
+      theta_l90  = reg_result$lower90,
+      theta_u90  = reg_result$upper90,
+      error      = theta_hat - theta_obs
+    ) %>%
+    dplyr::select(basin_id, gauge_id, cluster_id, theta_obs,
+           method, theta_hat, theta_l90, theta_u90, error)
+
+  # ======== TECHNIQUE 2: Hybrid k-NN ========
+  knn_result <- predict_knn_hybrid(
+    train_df     = train,
+    test_df      = test,
+    attr_cols    = attr_cols,
+    tau_col      = "tau_obs",
+    theta_col    = "theta_obs",
+    k            = 5,
+    alpha        = 0.6,
+    attr_weights = rep(1, length(attr_cols))
+  )
+
+  knn_df <- test %>%
+    mutate(
+      method     = "Hybrid_kNN",
+      theta_hat  = knn_result$theta_hat,
+      theta_l90  = knn_result$lower90,
+      theta_u90  = knn_result$upper90,
+      error      = theta_hat - theta_obs
+    ) %>%
+    dplyr::select(basin_id, gauge_id, cluster_id, theta_obs, method, theta_hat, theta_l90, theta_u90, error)
+
+  # Combine predictions
+  fold_predictions <- bind_rows(reg_df, knn_df)
+
+  # Compute metrics by method
+  fold_metrics <- fold_predictions %>%
+    group_by(method) %>%
+    group_modify(~ compute_metrics(
+      theta_obs = .x$theta_obs,
+      theta_hat = .x$theta_hat,
+      lower_ci  = .x$theta_l90,
+      upper_ci  = .x$theta_u90
+    )) %>%
+    ungroup() %>%
+    mutate(cluster_id = cid)
+
+  # Store results
+  predictions_loco[[as.character(cid)]]   <- fold_predictions
+  metrics_cluster[[as.character(cid)]]    <- fold_metrics
+
+  cat(" DONE\n")
+}
+
+# Combine all results
+all_predictions <- bind_rows(predictions_loco)
+all_metrics_cluster <- bind_rows(metrics_cluster)
+
+cat("\n=== LOCO CV Complete ===\n")
+cat("Total predictions:", nrow(all_predictions), "\n")
+cat("Total clusters evaluated:", length(unique(all_predictions$cluster_id)), "\n")
+
+print(head(all_predictions, 10))
+```
+
+---
+
+# 6. Overall Performance Metrics
+
+```{r overall-metrics}
+
+overall_metrics <- all_predictions %>%
+  group_by(method) %>%
+  group_modify(~ compute_metrics(
+    theta_obs = .x$theta_obs,
+    theta_hat = .x$theta_hat,
+    lower_ci  = .x$theta_l90,
+    upper_ci  = .x$theta_u90
+  )) %>%
+  ungroup()
+
+cat("\n=== OVERALL LOCO CV METRICS (Gumbel Copula) ===\n\n")
+print(overall_metrics)
+
+# Save metrics
+write_csv(overall_metrics,
+          "./02_output/Step6_output/06a_OverallMetrics_Gumbel.csv")
+
+knitr::kable(
+  overall_metrics %>%
+    mutate(across(where(is.numeric), round, 4)),
+  caption = "Overall spatial LOCO CV performance: Gumbel copula theta_Gumbel"
+)
+```
+
+---
+
+# 7. Diagnostic Visualizations
+
+## 7.1 Observed vs Predicted
+
+```{r fig-obs-vs-pred, fig.width=10, fig.height=5}
+
+p1 <- ggplot(all_predictions, aes(x = theta_obs, y = theta_hat)) +
+  geom_point(alpha = 0.6, size = 2.5, color = "steelblue") +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed",
+              color = "red", linewidth = 1) +
+  facet_wrap(~ method, scales = "free") +
+  theme_minimal() +
+  theme(
+    panel.grid = element_line(color = "grey90"),
+    panel.border = element_rect(fill = NA, color = "black")
+  ) +
+  labs(
+    x = expression(theta[obs]),
+    y = expression(hat(theta)),
+    title = "Observed vs Predicted Gumbel Theta (LOCO CV)"
+  )
+
+print(p1)
+
+ggsave("./02_output/Step6_output/06a_ObsVsPred_Gumbel.png",
+       width = 10, height = 5, dpi = 300)
+
+cat("Obs vs Pred plot saved.\n")
+```
+
+## 7.2 Residual Distribution
+
+```{r fig-residuals, fig.width=10, fig.height=5}
+
+p2 <- all_predictions %>%
+  mutate(residual = theta_hat - theta_obs) %>%
+  ggplot(aes(x = residual, fill = method)) +
+  geom_histogram(position = "identity", alpha = 0.6, bins = 25,
+                 color = "black", linewidth = 0.3) +
+  facet_wrap(~ method, scales = "free_y") +
+  theme_minimal() +
+  theme(
+    panel.grid = element_line(color = "grey90"),
+    panel.border = element_rect(fill = NA, color = "black")
+  ) +
+  scale_fill_manual(values = c("Robust_Regression" = "#1f77b4",
+                               "Hybrid_kNN" = "#ff7f0e")) +
+  labs(
+    x = "Residual (theta_hat - theta_obs)",
+    y = "Frequency",
+    title = "Residual Distribution - Gumbel Copula LOCO CV",
+    fill = "Method"
+  ) +
+  guides(fill = "none")
+
+print(p2)
+
+ggsave("./02_output/Step6_output/06a_Residuals_Gumbel.png",
+       width = 10, height = 5, dpi = 300)
+
+cat("Residual plot saved.\n")
+```
+
+## 7.3 Cluster-Level RMSE Map
+
+```{r fig-cluster-rmse, fig.width=10, fig.height=7}
+
+rmse_by_cluster <- all_predictions %>%
+  group_by(cluster_id, method) %>%
+  summarise(
+    RMSE = sqrt(mean((theta_hat - theta_obs)^2, na.rm = TRUE)),
+    n_basins = n(),
+    .groups = "drop"
+  )
+
+hex_rmse <- hex_grid %>%
+  left_join(rmse_by_cluster, by = "cluster_id")
+
+p3 <- ggplot(hex_rmse) +
+  geom_sf(aes(fill = RMSE), color = "black", linewidth = 0.2) +
+  facet_wrap(~ method) +
+  scale_fill_viridis_c(option = "C", na.value = "grey95",
+                       limits = c(0, NA)) +
+  theme_minimal() +
+  theme(
+    panel.grid = element_line(color = "grey90"),
+    panel.border = element_rect(fill = NA, color = "black"),
+    plot.title = element_text(hjust = 0.5, face = "bold")
+  ) +
+  labs(
+    title = "Spatial RMSE Distribution by Cluster (Gumbel)",
+    fill = "RMSE"
+  )
+
+print(p3)
+
+ggsave("./02_output/Step6_output/06a_ClusterRMSE_Map_Gumbel.png",
+       width = 10, height = 7, dpi = 300)
+
+cat("Cluster RMSE map saved.\n")
+```
+
+## 7.4 Error Metrics Comparison
+
+```{r fig-error-metrics, fig.width=10, fig.height=6}
+
+metrics_long <- all_metrics_cluster %>%
+  dplyr::select(cluster_id, method, RMSE, MAE, R2, Bias) %>%
+  pivot_longer(cols = c(RMSE, MAE, R2, Bias),
+               names_to = "metric", values_to = "value") %>%
+  filter(!is.na(value))
+
+p4 <- ggplot(metrics_long, aes(x = method, y = value, fill = method)) +
+  geom_boxplot(alpha = 0.7, color = "black", linewidth = 0.4) +
+  facet_wrap(~ metric, scales = "free_y", ncol = 4) +
+  theme_minimal() +
+  theme(
+    panel.grid = element_line(color = "grey90"),
+    panel.border = element_rect(fill = NA, color = "black"),
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  ) +
+  scale_fill_manual(values = c("Robust_Regression" = "#1f77b4",
+                               "Hybrid_kNN" = "#ff7f0e")) +
+  labs(
+    title = "Error Metrics Across Clusters (Gumbel)",
+    x = NULL, y = "Value",
+    fill = "Method"
+  ) +
+  guides(fill = "none")
+
+print(p4)
+
+ggsave("./02_output/Step6_output/06a_ErrorMetrics_Gumbel.png",
+       width = 10, height = 6, dpi = 300)
+
+cat("Error metrics plot saved.\n")
+```
+
+## 7.5 Prediction Interval Coverage
+
+```{r fig-coverage, fig.width=8, fig.height=5}
+
+coverage_df <- all_predictions %>%
+  mutate(in_ci = theta_obs >= theta_l90 & theta_obs <= theta_u90) %>%
+  group_by(method) %>%
+  summarise(
+    coverage = mean(in_ci, na.rm = TRUE),
+    n = n(),
+    .groups = "drop"
+  )
+
+p5 <- ggplot(coverage_df, aes(x = method, y = coverage, fill = method)) +
+  geom_col(width = 0.6, alpha = 0.8, color = "black", linewidth = 0.5) +
+  geom_hline(yintercept = 0.90, linetype = "dashed",
+             color = "red", linewidth = 1) +
+  coord_cartesian(ylim = c(0.6, 1.0)) +
+  theme_minimal() +
+  theme(
+    panel.grid = element_line(color = "grey90"),
+    panel.border = element_rect(fill = NA, color = "black"),
+    plot.title = element_text(hjust = 0.5, face = "bold")
+  ) +
+  scale_fill_manual(values = c("Robust_Regression" = "#1f77b4",
+                               "Hybrid_kNN" = "#ff7f0e")) +
+  geom_text(aes(y = coverage + 0.03, label = round(coverage, 3)),
+            vjust = 0, fontface = "bold", size = 4) +
+  labs(
+    title = "90% Prediction Interval Coverage (Gumbel)",
+    x = NULL,
+    y = "Coverage",
+    fill = "Method"
+  ) +
+  guides(fill = "none")
+
+print(p5)
+
+ggsave("./02_output/Step6_output/06a_Coverage_Gumbel.png",
+       width = 8, height = 5, dpi = 300)
+
+cat("Coverage plot saved.\n")
+```
+
+---
+
+# 8. Save All Outputs
+
+```{r save-outputs}
+
+# Create output directory
+dir.create("./02_output/Step6_output", showWarnings = FALSE, recursive = TRUE)
+
+# Save predictions
+write_csv(all_predictions,
+          "./02_output/Step6_output/06a_AllPredictions_Gumbel.csv")
+
+# Save cluster metrics
+write_csv(all_metrics_cluster,
+          "./02_output/Step6_output/06a_ClusterMetrics_Gumbel.csv")
+
+# Save cluster summary statistics
+cluster_summary_all <- all_predictions %>%
+  group_by(cluster_id, method) %>%
+  summarise(
+    n = n(),
+    mean_theta_obs = mean(theta_obs, na.rm = TRUE),
+    mean_theta_hat = mean(theta_hat, na.rm = TRUE),
+    RMSE = sqrt(mean((theta_hat - theta_obs)^2, na.rm = TRUE)),
+    MAE = mean(abs(theta_hat - theta_obs), na.rm = TRUE),
+    .groups = "drop"
+  )
+
+write_csv(cluster_summary_all,
+          "./02_output/Step6_output/06a_ClusterSummary_Gumbel.csv")
+
+cat("\n=== Files Saved Successfully ===\n")
+cat("1. 06a_AllPredictions_Gumbel.csv\n")
+cat("2. 06a_ClusterMetrics_Gumbel.csv\n")
+cat("3. 06a_OverallMetrics_Gumbel.csv\n")
+cat("4. 06a_ClusterSummary_Gumbel.csv\n\n")
+
+cat("Figures saved:\n")
+cat("1. 06a_Map_HexClusters_Gumbel.png\n")
+cat("2. 06a_ObsVsPred_Gumbel.png\n")
+cat("3. 06a_Residuals_Gumbel.png\n")
+cat("4. 06a_ClusterRMSE_Map_Gumbel.png\n")
+cat("5. 06a_ErrorMetrics_Gumbel.png\n")
+cat("6. 06a_Coverage_Gumbel.png\n")
+```
+
+---
+
+# 9. Summary and Interpretation
+
+```{r summary}
+
+cat("\n")
+cat("SPATIAL LOCO CV VALIDATION SUMMARY - GUMBEL COPULA", "\n")
+
+cat("Dataset Overview:\n")
+cat("  - Total basins evaluated:", nrow(all_predictions) / 2, "\n")
+cat("  - Number of clusters:", length(unique(all_predictions$cluster_id)), "\n")
+cat("  - Regionalization techniques: 2 (Robust Regression, Hybrid k-NN)\n\n")
+
+cat("Overall Performance (Gumbel theta):\n")
+print(overall_metrics)
+
+cat("\n\nInterpretation:\n")
+cat("  RMSE < 1.0 (excellent) | 1.0-3.0 (acceptable) | > 3.0 (poor)\n")
+cat("  MAE  < 0.8 (good)       | > 0.8 (requires review)\n")
+cat("  R2   > 0.60 (good)      | < 0.60 (requires review)\n")
+cat("  Bias ~ 0 (unbiased)     | Large bias (systematic error)\n")
+cat("  Coverage ~ 0.90 (nominal 90% CI)\n\n")
+
+```
+
+---
+
+# References
+
+- Nelsen, R.B. (2006). An Introduction to Copulas (2nd ed.). Springer.
+- Joe, H. (2014). Dependence Modeling with Copulas. CRC Press.
+- Genest, C., et al. (2009). Copula modeling in hydrology. Advances in Water Resources, 32(8), 1122-1140.
+
+---
+
+*Generated:* `r Sys.time()`

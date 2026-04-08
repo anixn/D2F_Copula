@@ -1,0 +1,811 @@
+---
+title: "Technique 2: Hybrid Attribute-Copula k-NN - Frank Copula"
+subtitle: "Copula-Based Regionalization Framework (Fixed Distance Calculation)"
+author: "Research Team"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    fig_width: 10
+    fig_height: 6
+    dpi: 300
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  fig.width = 10,
+  fig.height = 6,
+  dpi = 300,
+  dev = c("png", "pdf"),
+  comment = "#>"
+)
+
+set.seed(12345)
+```
+
+## 1. Overview
+
+**Technique 2** implements a hybrid distance-based k-nearest neighbors (k-NN) approach to regionalize Frank copula parameters to ungauged basins. This method combines spatial similarity (catchment attributes) with copula similarity (Kendall's tau proximity) to identify similar gauged basins.
+
+**Frank Copula Characteristics:**
+
+- **Tail Dependence**: $\lambda_U = \lambda_L = 0$ (no upper or lower tail dependence)
+- **Parameter Range**: $\theta \in (-\infty, \infty) \setminus \{0\}$
+  - $\theta > 0$: positive dependence
+  - $\theta < 0$: negative dependence
+  - $\theta \to 0$: independence
+- **Interpretation**: Frank copula exhibits symmetric dependence throughout the entire distribution
+- **Suitability**: Appropriate for modeling symmetric dependence without extreme tail behavior, suitable for moderate drought-to-flood transitions and general dependence patterns
+
+**Kendall's Tau Relationship**: For Frank copula, $\tau = 1 - \frac{4}{\theta} + \frac{4}{\theta^2}\int_0^\theta \frac{t}{e^t - 1} dt$ (complex nonlinear relationship)
+
+**Hybrid Distance Metric (CORRECTED):**
+
+$$d_{\text{combined}}(i,u) = \sqrt{\alpha \cdot \left(\frac{d_{\text{spatial},i}}{s_{\text{spatial}}}\right)^2 + (1-\alpha) \cdot \left(\frac{d_{\text{copula},i}}{s_{\text{copula}}}\right)^2}$$
+
+where:
+
+- $d_{\text{spatial},i}$ = Euclidean distance in standardized attribute space
+- $d_{\text{copula},i}$ = Absolute difference in Kendall's tau: $|\tau_i - \tau_u|$
+- $s_{\text{spatial}}$ = Scale factor (median spatial distance)
+- $s_{\text{copula}}$ = Scale factor (median tau difference)
+- $\alpha$ = Weight for spatial information (optimized via grid search)
+- $k$ = Number of nearest neighbors (optimized via grid search)
+
+**Key Fix**: Direct tau difference instead of empirical CDF, with proper normalization.
+
+**Inverse Distance Weighting (IDW):**
+
+$$\hat{\theta}_u = \frac{\sum_{i=1}^{k} w_i \cdot \theta_i}{\sum_{i=1}^{k} w_i}, \quad w_i = \frac{1}{d_{\text{combined},i}^2 + \epsilon}$$
+
+where $\epsilon = 10^{-10}$ prevents division by zero.
+
+**Advantages over Technique 1:**
+
+- Nonparametric: No linear model assumptions
+- Local: Uses only most similar basins
+- Flexible: Adapts to local relationships
+- Robust: Less sensitive to outliers through k-NN averaging
+- Optimized: Hyperparameters tuned via cross-validation
+
+## 2. Required Libraries
+
+```{r load-libraries}
+library(dplyr)
+library(tibble)
+library(readr)
+library(stringr)
+library(caret)
+library(ggplot2)
+library(viridis)
+
+cat("All libraries loaded successfully.\n")
+```
+
+## 3. Load and Prepare Data
+
+```{r load-data}
+d2f_data <- read_csv("./02_output/Step02_D2F_suitable.csv", show_col_types = FALSE)
+
+col_name <- colnames(d2f_data)
+colnames(d2f_data)[col_name == "Basin_ID"] <- "basin_id"
+colnames(d2f_data)[col_name == "theta_frank"] <- "frank_theta"
+colnames(d2f_data)[col_name == "tau"] <- "kendall_tau"
+colnames(d2f_data)[col_name == "n_D2F_pairs"] <- "n_transitions"
+
+# Filter for basins with valid Frank parameters
+# Frank copula can have positive or negative theta (both dependencies modeled)
+d2f_data <- d2f_data %>%
+  filter(!is.na(frank_theta), frank_theta != 0)
+
+# Separate positive and negative dependencies for analysis
+message("\nFrank Copula Dependency Distribution:")
+message("Positive dependence (theta > 0): ", sum(d2f_data$frank_theta > 0, na.rm = TRUE), " basins")
+message("Negative dependence (theta < 0): ", sum(d2f_data$frank_theta < 0, na.rm = TRUE), " basins")
+
+catchment_attrs <- read_csv("./02_output/Step03_selected_attibute_catbased.csv",
+                             show_col_types = FALSE)
+catchment_attrs <- catchment_attrs %>% mutate(gauge_id = gsub("hysets_", "", gauge_id))
+
+small_ids <- d2f_data$basin_id
+big_ids <- catchment_attrs$gauge_id
+
+match_df <- do.call(
+  rbind,
+  lapply(seq_along(small_ids), function(i) {
+    hits <- grep(paste0(small_ids[i], "$"), big_ids)
+    if (length(hits) == 0) {
+      return(NULL)
+    }
+    data.frame(
+      small_id = small_ids[i],
+      small_idx = i,
+      big_id = big_ids[hits],
+      big_idx = hits,
+      stringsAsFactors = FALSE
+    )
+  })
+)
+
+catchment_attrs <- catchment_attrs[match_df$big_idx, ]
+
+regression_data <- d2f_data %>%
+  inner_join(
+    catchment_attrs %>% rename(basin_id = gauge_id),
+    by = "basin_id"
+  ) %>%
+  mutate(
+    across(
+      c(area, area_fraction_used_for_aggregation, p_mean, high_prec_dur,
+        high_prec_freq, pet_mm_s07, aet_mm_s02, aridity_ERA5_LAND,
+        seasonality_FAO_PM, cmi_ix_s08, run_mm_syr, gwt_cm_sav,
+        sgr_dk_sav, slt_pc_sav, cly_pc_sav, soc_th_sav, ero_kh_sav,
+        ppd_pk_sav, for_pc_sse, crp_pc_sse, pst_pc_sse, lka_pc_sse,
+        pnv_cl_smj, glc_cl_smj, fec_cl_smj, fmh_cl_smj, tbi_cl_smj,
+        hdi_ix_sav, gdp_ud_sav),
+      list(ln = ~ log(pmax(.x, 0.01)))
+    )
+  )
+
+message("Regression dataset: ", nrow(regression_data), " gauged basins")
+message("Copula family: Frank (symmetric dependence, no tail dependence)")
+```
+
+## 4. Data Preparation
+
+```{r data-preparation}
+regression_data_clean <- regression_data %>%
+  dplyr::select(basin_id, frank_theta, kendall_tau, ends_with("_ln"))
+
+n <- ncol(regression_data_clean)
+index <- which(is.na(rowSums(regression_data_clean[, 2:n])))
+
+if (length(index) > 0) {
+  regression_data_clean <- regression_data_clean[-index, ]
+}
+
+X_log <- regression_data_clean %>%
+  dplyr::select(ends_with("_ln")) %>%
+  as.matrix()
+
+y <- regression_data_clean$frank_theta
+tau_obs <- regression_data_clean$kendall_tau
+
+message("\n--- Response Variable (Frank theta) ---")
+message("Mean: ", round(mean(y, na.rm = TRUE), 3))
+message("Std Dev: ", round(sd(y, na.rm = TRUE), 3))
+message("Range: [", round(min(y, na.rm = TRUE), 3), ", ", round(max(y, na.rm = TRUE), 3), "]")
+message("Note: Negative theta indicates negative dependence")
+
+message("\n--- Kendall's Tau Statistics ---")
+message("Mean: ", round(mean(tau_obs, na.rm = TRUE), 3))
+message("Std Dev: ", round(sd(tau_obs, na.rm = TRUE), 3))
+message("Range: [", round(min(tau_obs, na.rm = TRUE), 3), ", ", round(max(tau_obs, na.rm = TRUE), 3), "]")
+
+nzv_cols <- caret::nearZeroVar(X_log, saveMetrics = FALSE)
+if (length(nzv_cols) > 0) {
+  X_log <- X_log[, -nzv_cols]
+  message("Removed ", length(nzv_cols), " near-zero variance predictors")
+}
+
+message("Final predictor count: ", ncol(X_log))
+```
+
+## 5. Attribute Standardization
+
+```{r standardization}
+attr_means <- colMeans(X_log, na.rm = TRUE)
+attr_sds <- apply(X_log, 2, sd, na.rm = TRUE)
+
+X_standardized <- scale(X_log, center = attr_means, scale = attr_sds)
+
+message("\n--- Standardization Complete ---")
+message("All attributes scaled to mean=0, sd=1")
+```
+
+## 6. Grid Search for Optimal Hyperparameters (FIXED)
+
+```{r grid-search, cache=TRUE}
+# Define grid
+k_grid <- seq(2, 20, by = 1)
+alpha_grid <- seq(0.1, 0.9, by = 0.1)
+
+grid <- expand.grid(k = k_grid, alpha = alpha_grid)
+
+message("\n--- Grid Search Configuration ---")
+message("k range: [", min(k_grid), ", ", max(k_grid), "]")
+message("alpha range: [", min(alpha_grid), ", ", max(alpha_grid), "]")
+message("Total combinations: ", nrow(grid))
+message("\nRunning LOOCV for each combination...")
+message("This may take several minutes...\n")
+
+# Function to evaluate one hyperparameter combination (FIXED VERSION)
+evaluate_knn_fixed <- function(k_val, alpha_val, X_standardized, y, tau_obs) {
+  n_basins <- nrow(X_standardized)
+  predictions <- numeric(n_basins)
+
+  for (idx in seq_len(n_basins)) {
+    X_train <- X_standardized[-idx, ]
+    X_test <- X_standardized[idx, , drop = FALSE]
+
+    tau_train <- tau_obs[-idx]
+    tau_test <- tau_obs[idx]
+
+    theta_train <- y[-idx]
+
+    # Spatial distance (Euclidean in standardized space)
+    diff_matrix <- sweep(X_train, 2, as.numeric(X_test), "-")
+    d_spatial <- sqrt(rowSums(diff_matrix^2, na.rm = TRUE))
+
+    # Copula distance (FIXED: Direct tau difference)
+    d_copula <- abs(tau_train - tau_test)
+
+    # Normalize distances to [0, 1] range using median scaling
+    median_d_spatial <- median(d_spatial, na.rm = TRUE)
+    median_d_copula <- median(d_copula, na.rm = TRUE)
+
+    # Prevent division by zero
+    if (median_d_spatial < 1e-10) median_d_spatial <- 1.0
+    if (median_d_copula < 1e-10) median_d_copula <- 1.0
+
+    d_spatial_norm <- d_spatial / median_d_spatial
+    d_copula_norm <- d_copula / median_d_copula
+
+    # Combined distance with normalization
+    d_combined <- sqrt(alpha_val * d_spatial_norm^2 + (1 - alpha_val) * d_copula_norm^2)
+
+    # k-NN selection
+    neighbors_idx <- order(d_combined)[1:k_val]
+
+    # IDW prediction
+    neighbors_dist <- d_combined[neighbors_idx]
+    neighbors_theta <- theta_train[neighbors_idx]
+
+    weights_idw <- 1 / (neighbors_dist^2 + 1e-10)
+    predictions[idx] <- sum(weights_idw * neighbors_theta) / sum(weights_idw)
+  }
+
+  # Calculate R-squared
+  ss_res <- sum((y - predictions)^2)
+  ss_tot <- sum((y - mean(y))^2)
+  r_squared <- 1 - (ss_res / ss_tot)
+
+  # Calculate RMSE
+  rmse <- sqrt(mean((y - predictions)^2))
+
+  return(c(r_squared = r_squared, rmse = rmse))
+}
+
+# Run grid search with fixed function
+grid_results <- vector("list", nrow(grid))
+
+for (i in seq_len(nrow(grid))) {
+  if (i %% 10 == 0) {
+    cat("Progress:", round(100 * i / nrow(grid)), "%\n")
+  }
+
+  results <- evaluate_knn_fixed(
+    k_val = grid$k[i],
+    alpha_val = grid$alpha[i],
+    X_standardized = X_standardized,
+    y = y,
+    tau_obs = tau_obs
+  )
+
+  grid_results[[i]] <- tibble(
+    k = grid$k[i],
+    alpha = grid$alpha[i],
+    r_squared = results["r_squared"],
+    rmse = results["rmse"]
+  )
+}
+
+grid_results_df <- bind_rows(grid_results)
+
+# Find optimal parameters
+best_idx <- which.max(grid_results_df$r_squared)
+optimal_k <- grid_results_df$k[best_idx]
+optimal_alpha <- grid_results_df$alpha[best_idx]
+best_r_squared <- grid_results_df$r_squared[best_idx]
+best_rmse <- grid_results_df$rmse[best_idx]
+
+message("\n=== OPTIMAL HYPERPARAMETERS ===")
+message("Optimal k (neighbors): ", optimal_k)
+message("Optimal alpha (spatial weight): ", optimal_alpha)
+message("Best R-squared: ", round(best_r_squared, 4))
+message("Best RMSE: ", round(best_rmse, 4))
+message("===============================\n")
+
+# Find best pure spatial and pure copula for comparison
+pure_spatial_idx <- which(grid_results_df$alpha == 0.9)
+best_spatial_k_idx <- pure_spatial_idx[which.max(grid_results_df$r_squared[pure_spatial_idx])]
+
+pure_copula_idx <- which(grid_results_df$alpha == 0.1)
+best_copula_k_idx <- pure_copula_idx[which.max(grid_results_df$r_squared[pure_copula_idx])]
+
+message("--- Performance Comparison ---")
+message("Pure Spatial (alpha=0.9): R-squared = ",
+        round(grid_results_df$r_squared[best_spatial_k_idx], 4),
+        " at k = ", grid_results_df$k[best_spatial_k_idx])
+message("Pure Copula (alpha=0.1): R-squared = ",
+        round(grid_results_df$r_squared[best_copula_k_idx], 4),
+        " at k = ", grid_results_df$k[best_copula_k_idx])
+message("Hybrid (optimal): R-squared = ", round(best_r_squared, 4),
+        " at k = ", optimal_k, ", alpha = ", optimal_alpha)
+
+# Save grid search results
+write_csv(grid_results_df, file = "./02_output/Step5_output/Tech2_GridSearch_Results_Frank.csv")
+```
+
+## 7. Visualize Grid Search Results
+
+```{r grid-visualization, fig.width=14, fig.height=10}
+# R-squared heatmap
+p1 <- ggplot(grid_results_df, aes(x = factor(k), y = factor(alpha), fill = r_squared)) +
+  geom_tile() +
+  geom_point(data = grid_results_df[best_idx, ],
+             aes(x = factor(k), y = factor(alpha)),
+             color = "red", size = 5, shape = 4, stroke = 2) +
+  scale_fill_viridis(option = "viridis", direction = 1, name = "R-squared") +
+  geom_text(aes(label = round(r_squared, 3)), size = 2.5, color = "white") +
+  labs(
+    title = "Grid Search: R-squared Performance (Frank Copula)",
+    x = "k (Number of Neighbors)",
+    y = "alpha (Spatial Weight)"
+  ) +
+  theme_bw(base_size = 14) +
+  theme(
+    axis.text.x = element_text(angle = 0, hjust = 0.5),
+    legend.position = "right",
+    plot.title = element_text(face = "bold", hjust = 0.5)
+  )
+
+# RMSE heatmap
+p2 <- ggplot(grid_results_df, aes(x = factor(k), y = factor(alpha), fill = rmse)) +
+  geom_tile() +
+  geom_point(data = grid_results_df[best_idx, ],
+             aes(x = factor(k), y = factor(alpha)),
+             color = "red", size = 5, shape = 4, stroke = 2) +
+  scale_fill_viridis(option = "plasma", direction = -1, name = "RMSE") +
+  labs(
+    title = "Grid Search: RMSE Performance (Frank Copula)",
+    x = "k (Number of Neighbors)",
+    y = "alpha (Spatial Weight)"
+  ) +
+  theme_bw(base_size = 14) +
+  theme(
+    axis.text.x = element_text(angle = 0, hjust = 0.5),
+    legend.position = "right",
+    plot.title = element_text(face = "bold", hjust = 0.5)
+  )
+
+print(p1)
+print(p2)
+
+# Performance by k
+p3 <- ggplot(grid_results_df, aes(x = k, y = r_squared, color = factor(alpha))) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  geom_vline(xintercept = optimal_k, linetype = "dashed", color = "red", linewidth = 1) +
+  scale_color_viridis(discrete = TRUE, option = "turbo", name = "alpha") +
+  labs(
+    title = "R-squared vs k for Different alpha Values (Frank)",
+    x = "k (Number of Neighbors)",
+    y = "R-squared"
+  ) +
+  theme_bw(base_size = 14) +
+  theme(legend.position = "right", plot.title = element_text(face = "bold", hjust = 0.5))
+
+# Performance by alpha
+p4 <- ggplot(grid_results_df, aes(x = alpha, y = r_squared, color = factor(k))) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  geom_vline(xintercept = optimal_alpha, linetype = "dashed", color = "red", linewidth = 1) +
+  scale_color_viridis(discrete = TRUE, option = "turbo", name = "k") +
+  labs(
+    title = "R-squared vs alpha for Different k Values (Frank)",
+    x = "alpha (Spatial Weight)",
+    y = "R-squared"
+  ) +
+  theme_bw(base_size = 14) +
+  theme(legend.position = "right", plot.title = element_text(face = "bold", hjust = 0.5))
+
+print(p3)
+print(p4)
+
+
+library(patchwork)
+p <- (p1 | p2) / (p3 | p4)
+
+pdf(file = "./02_output/Step5_output/Fitting_optimal_wt_Frank.pdf", width = 16, height = 12, pointsize = 16)
+p
+dev.off()
+```
+
+## 8. Final Model with Optimal Parameters (FIXED)
+
+```{r loocv-optimal}
+message("\n--- Running Final LOOCV with Optimal Parameters ---")
+message("k = ", optimal_k)
+message("alpha = ", optimal_alpha)
+
+n_basins <- nrow(regression_data_clean)
+loocv_results <- vector("list", n_basins)
+
+pb_interval <- max(1, floor(n_basins / 10))
+
+for (idx in seq_len(n_basins)) {
+  if (idx %% pb_interval == 0) {
+    cat("LOOCV Progress:", round(100 * idx / n_basins), "%\n")
+  }
+
+  # Leave one out
+  test_basin <- regression_data_clean[idx, ]
+  train_subset <- regression_data_clean[-idx, ]
+
+  X_train <- X_standardized[-idx, ]
+  X_test <- X_standardized[idx, , drop = FALSE]
+
+  tau_train <- train_subset$kendall_tau
+  tau_test <- test_basin$kendall_tau
+
+  # Spatial distance (Euclidean in standardized space)
+  diff_matrix <- sweep(X_train, 2, as.numeric(X_test), "-")
+  d_spatial <- sqrt(rowSums(diff_matrix^2, na.rm = TRUE))
+
+  # Copula distance (FIXED: Direct tau difference)
+  d_copula <- abs(tau_train - tau_test)
+
+  # Normalize distances
+  median_d_spatial <- median(d_spatial, na.rm = TRUE)
+  median_d_copula <- median(d_copula, na.rm = TRUE)
+
+  if (median_d_spatial < 1e-10) median_d_spatial <- 1.0
+  if (median_d_copula < 1e-10) median_d_copula <- 1.0
+
+  d_spatial_norm <- d_spatial / median_d_spatial
+  d_copula_norm <- d_copula / median_d_copula
+
+  # Combined distance with optimal alpha
+  d_combined <- sqrt(optimal_alpha * d_spatial_norm^2 +
+                     (1 - optimal_alpha) * d_copula_norm^2)
+
+  # k-NN selection with optimal k
+  neighbors_idx <- order(d_combined)[1:optimal_k]
+
+  # IDW prediction
+  neighbors_dist <- d_combined[neighbors_idx]
+  neighbors_theta <- train_subset$frank_theta[neighbors_idx]
+
+  weights_idw <- 1 / (neighbors_dist^2 + 1e-10)
+  theta_predicted <- sum(weights_idw * neighbors_theta) / sum(weights_idw)
+
+  # Uncertainty quantification
+  weights_idw_norm <- weights_idw / sum(weights_idw)
+  neighbor_variance <- sum(weights_idw_norm * (neighbors_theta - theta_predicted)^2)
+  se_prediction <- sqrt(neighbor_variance)
+
+  # Store results
+  loocv_results[[idx]] <- tibble(
+    basin_id = test_basin$basin_id,
+    observed_theta = test_basin$frank_theta,
+    predicted_theta = theta_predicted,
+    se = se_prediction,
+    d_spatial_mean = mean(d_spatial[neighbors_idx]),
+    d_copula_mean = mean(d_copula[neighbors_idx]),
+    d_combined_mean = mean(d_combined[neighbors_idx])
+  )
+}
+
+loocv_df <- bind_rows(loocv_results)
+
+message("\nLOOCV completed for ", nrow(loocv_df), " basins.")
+```
+
+## 9. Model Diagnostics
+
+```{r diagnostics}
+fitted_values <- loocv_df$predicted_theta
+residuals_model <- loocv_df$observed_theta - loocv_df$predicted_theta
+
+ss_res <- sum(residuals_model^2)
+ss_tot <- sum((loocv_df$observed_theta - mean(loocv_df$observed_theta))^2)
+
+r_squared <- 1 - (ss_res / ss_tot)
+rmse <- sqrt(mean(residuals_model^2))
+mae <- mean(abs(residuals_model))
+bias <- mean(residuals_model)
+
+nse <- 1 - ss_res / ss_tot
+pbias <- 100 * sum(residuals_model) / sum(loocv_df$observed_theta)
+
+message("\n--- Model Fit Statistics (Frank Copula - Optimized Hybrid k-NN) ---")
+message("R-squared: ", round(r_squared, 4))
+message("RMSE: ", round(rmse, 4))
+message("MAE: ", round(mae, 4))
+message("Bias: ", round(bias, 4))
+message("NSE: ", round(nse, 4))
+message("PBIAS (%): ", round(pbias, 2))
+```
+
+```{r diagnostic-plots, fig.width=12, fig.height=8}
+
+
+svg(filename = "./02_output/Step5_output/Tech2_Frank_Fit.svg", width = 12, height = 12, pointsize = 16)
+par(mfrow = c(2, 2), mar = c(4.5, 4.5, 2.5, 1.5), cex.lab = 1.2, cex.axis = 1.1, cex.main = 1.3)
+
+plot(fitted_values, residuals_model,
+     main = "Residuals vs Fitted (Frank Copula - k-NN)",
+     xlab = expression(paste("Fitted ", theta[Frank])),
+     ylab = "Residuals",
+     pch = 19, col = rgb(0, 0, 0.7, 0.5), cex = 1.2
+)
+grid()
+
+abline(h = 0, col = "red", lwd = 2, lty = 2)
+loess_fit <- loess(residuals_model ~ fitted_values)
+lines(sort(fitted_values), predict(loess_fit)[order(fitted_values)], col = "blue", lwd = 2)
+
+qqnorm(residuals_model,
+       main = "Normal Q-Q Plot",
+       pch = 19, col = rgb(0, 0, 0.7, 0.5), cex = 1.2,
+       cex.lab = 1.2, cex.axis = 1.1
+)
+
+grid()
+
+qqline(residuals_model, col = "red", lwd = 2, lty = 2)
+
+sqrt_abs_resid <- sqrt(abs(residuals_model))
+plot(fitted_values, sqrt_abs_resid,
+     main = "Scale-Location",
+     xlab = expression(paste("Fitted ", theta[Frank])),
+     ylab = expression(sqrt("|Residuals|")),
+     pch = 19, col = rgb(0, 0, 0.7, 0.5), cex = 1.2
+)
+
+grid()
+
+loess_fit2 <- loess(sqrt_abs_resid ~ fitted_values)
+lines(sort(fitted_values), predict(loess_fit2)[order(fitted_values)], col = "red", lwd = 2)
+
+plot(loocv_df$observed_theta, fitted_values,
+     main = "Observed vs Predicted",
+     xlab = expression(paste("Observed ", theta[Frank])),
+     ylab = expression(paste("Predicted ", theta[Frank])),
+     pch = 19, col = rgb(0, 0, 0.7, 0.5), cex = 1.2
+)
+
+grid()
+
+abline(0, 1, col = "red", lwd = 2, lty = 2)
+legend("topleft", legend = paste("R-squared =", round(r_squared, 3)), bty = "n", cex = 1.2)
+
+dev.off()
+
+par(mfrow = c(1, 1))
+```
+
+## 10. Distance Component Analysis
+
+```{r distance-analysis, fig.width=12, fig.height=5}
+
+
+svg(filename = "./02_output/Step5_output/Distance_comp_analysis_Frank.svg", width = 12, height = 6, pointsize = 14)
+
+par(mfrow = c(1, 2), mar = c(4.5, 4.5, 2.5, 1.5), cex.lab = 1.2, cex.axis = 1.1, cex.main = 1.3)
+
+plot(loocv_df$d_spatial_mean, loocv_df$d_copula_mean,
+     main = "Spatial vs Copula Distance Components",
+     xlab = "Mean Spatial Distance (k-NN)",
+     ylab = "Mean Copula Distance (k-NN)",
+     pch = 19, col = rgb(0, 0, 0.7, 0.5), cex = 1.2
+)
+grid()
+plot(loocv_df$d_combined_mean, abs(residuals_model),
+     main = "Combined Distance vs Absolute Error",
+     xlab = "Mean Combined Distance (k-NN)",
+     ylab = "Absolute Error",
+     pch = 19, col = rgb(0, 0, 0.7, 0.5), cex = 1.2
+)
+loess_fit3 <- loess(abs(residuals_model) ~ loocv_df$d_combined_mean)
+lines(sort(loocv_df$d_combined_mean),
+      predict(loess_fit3)[order(loocv_df$d_combined_mean)],
+      col = "blue", lwd = 2)
+grid()
+dev.off()
+par(mfrow = c(1, 1))
+```
+
+## 11. Prediction for Ungauged Basin
+
+```{r predict-ungauged}
+example_ungauged_attrs <- colMeans(X_log)
+example_ungauged_tau <- mean(tau_obs)
+
+X_ungauged_standardized <- (example_ungauged_attrs - attr_means) / attr_sds
+
+# Spatial distance
+diff_matrix_ungauged <- sweep(X_standardized, 2, X_ungauged_standardized, "-")
+d_spatial_ungauged <- sqrt(rowSums(diff_matrix_ungauged^2, na.rm = TRUE))
+
+# Copula distance (FIXED)
+d_copula_ungauged <- abs(tau_obs - example_ungauged_tau)
+
+# Normalize distances
+median_d_spatial <- median(d_spatial_ungauged, na.rm = TRUE)
+median_d_copula <- median(d_copula_ungauged, na.rm = TRUE)
+
+if (median_d_spatial < 1e-10) median_d_spatial <- 1.0
+if (median_d_copula < 1e-10) median_d_copula <- 1.0
+
+d_spatial_norm <- d_spatial_ungauged / median_d_spatial
+d_copula_norm <- d_copula_ungauged / median_d_copula
+
+# Combined distance with optimal alpha
+d_combined_ungauged <- sqrt(optimal_alpha * d_spatial_norm^2 +
+                              (1 - optimal_alpha) * d_copula_norm^2)
+
+# k-NN selection with optimal k
+neighbors_idx_ungauged <- order(d_combined_ungauged)[1:optimal_k]
+
+# IDW prediction
+neighbors_dist_ungauged <- d_combined_ungauged[neighbors_idx_ungauged]
+neighbors_theta_ungauged <- y[neighbors_idx_ungauged]
+
+weights_idw_ungauged <- 1 / (neighbors_dist_ungauged^2 + 1e-10)
+theta_pred_ungauged <- sum(weights_idw_ungauged * neighbors_theta_ungauged) / sum(weights_idw_ungauged)
+
+# Uncertainty
+weights_idw_norm_ungauged <- weights_idw_ungauged / sum(weights_idw_ungauged)
+neighbor_variance_ungauged <- sum(weights_idw_norm_ungauged *
+                                    (neighbors_theta_ungauged - theta_pred_ungauged)^2)
+se_ungauged <- sqrt(neighbor_variance_ungauged)
+
+ci_lower <- theta_pred_ungauged - 1.645 * se_ungauged
+ci_upper <- theta_pred_ungauged + 1.645 * se_ungauged
+
+prediction_result <- tibble(
+  method = "Optimized Hybrid k-NN - Frank Copula (FIXED)",
+  frank_theta_predicted = theta_pred_ungauged,
+  se = se_ungauged,
+  ci_lower_90pct = ci_lower,
+  ci_upper_90pct = ci_upper,
+  k_neighbors = optimal_k,
+  alpha = optimal_alpha,
+  copula_family = "Frank (symmetric dependence, no tail dependence)"
+)
+
+print(prediction_result)
+```
+
+## 12. Save Outputs
+
+```{r save-outputs}
+write_csv(loocv_df, file = paste0("./02_output/Step5_output/Tech2_OptimizedkNN_Frank_loocv_results.csv"))
+
+write_csv(prediction_result, file = paste0("./02_output/Step5_output/Tech2_OptimizedkNN_Frank_predictions.csv"))
+
+diagnostics_summary <- tibble(
+  metric = c("R-squared", "RMSE", "MAE", "Bias", "NSE", "PBIAS (%)",
+             "N_basins", "k_neighbors", "alpha"),
+  value = c(r_squared, rmse, mae, bias, nse, pbias,
+            nrow(regression_data_clean), optimal_k, optimal_alpha)
+)
+
+write_csv(diagnostics_summary, file = paste0("./02_output/Step5_output/Tech2_OptimizedkNN_Frank_diagnostics.csv"))
+
+message("\nOutputs saved successfully")
+```
+
+## 13. Comparison with Kendall's Tau
+
+```{r tau-comparison, fig.width=10, fig.height=5}
+if ("kendall_tau" %in% colnames(regression_data)) {
+  tau_data <- regression_data %>%
+    dplyr::select(basin_id, frank_theta, kendall_tau) %>%
+    filter(!is.na(kendall_tau))
+
+  if (nrow(tau_data) > 0) {
+
+    svg(filename = "./02_output/Step5_output/Tech2_Kendall_vs_Fit_Frank.svg", width = 12, height = 6, pointsize = 14)
+    par(mfrow = c(1, 2), mar = c(4.5, 4.5, 2.5, 1.5), cex.lab = 1.2, cex.axis = 1.1)
+
+    plot(tau_data$kendall_tau, tau_data$frank_theta,
+         main = expression(paste(theta[Frank], " vs Kendall's ", tau)),
+         xlab = "Kendall's tau",
+         ylab = expression(theta[Frank]),
+         pch = 19, col = rgb(0, 0, 0.7, 0.5), cex = 1.2
+    )
+    abline(lm(frank_theta ~ kendall_tau, data = tau_data), col = "red", lwd = 2, lty = 2)
+    cor_val <- cor(tau_data$kendall_tau, tau_data$frank_theta, use = "complete.obs")
+    legend("topleft", legend = paste("r =", round(cor_val, 3)), bty = "n", cex = 1.2)
+
+    plot(loocv_df$observed_theta, fitted_values,
+         main = "Model Performance",
+         xlab = expression(paste("Observed ", theta[Frank])),
+         ylab = expression(paste("Predicted ", theta[Frank])),
+         pch = 19, col = rgb(0, 0, 0.7, 0.5), cex = 1.2
+    )
+    abline(0, 1, col = "red", lwd = 2, lty = 2)
+    legend("topleft", legend = paste("R-squared =", round(r_squared, 3)), bty = "n", cex = 1.2)
+    dev.off()
+    par(mfrow = c(1, 1))
+  }
+}
+```
+
+## 14. Positive vs Negative Dependence Analysis
+
+```{r dependence-analysis, fig.width=10, fig.height=5}
+# Separate positive and negative theta predictions
+loocv_df <- loocv_df %>%
+  mutate(
+    dependence_type = ifelse(observed_theta > 0, "Positive", "Negative")
+  )
+
+positive_df <- loocv_df %>% filter(dependence_type == "Positive")
+negative_df <- loocv_df %>% filter(dependence_type == "Negative")
+
+if (nrow(positive_df) > 0 & nrow(negative_df) > 0) {
+  # Calculate separate R-squared for each type
+  r2_positive <- 1 - sum((positive_df$observed_theta - positive_df$predicted_theta)^2) /
+                      sum((positive_df$observed_theta - mean(positive_df$observed_theta))^2)
+
+  r2_negative <- 1 - sum((negative_df$observed_theta - negative_df$predicted_theta)^2) /
+                      sum((negative_df$observed_theta - mean(negative_df$observed_theta))^2)
+
+  message("\n--- Dependence Type Analysis ---")
+  message("Positive dependence basins: ", nrow(positive_df))
+  message("  R-squared: ", round(r2_positive, 4))
+  message("Negative dependence basins: ", nrow(negative_df))
+  message("  R-squared: ", round(r2_negative, 4))
+
+  # Plot
+  svg(filename = "./02_output/Step5_output/Dependence_Frank.svg", width = 12, height = 6, pointsize = 16)
+  par(mfrow = c(1, 2), mar = c(4.5, 4.5, 2.5, 1.5))
+
+  plot(positive_df$observed_theta, positive_df$predicted_theta,
+       main = "Positive Dependence",
+       xlab = expression(paste("Observed ", theta[Frank])),
+       ylab = expression(paste("Predicted ", theta[Frank])),
+       pch = 19, col = rgb(0, 0.5, 0, 0.5), cex = 1.2,
+       xlim = range(c(positive_df$observed_theta, positive_df$predicted_theta)),
+       ylim = range(c(positive_df$observed_theta, positive_df$predicted_theta))
+  )
+  abline(0, 1, col = "red", lwd = 2, lty = 2)
+  legend("topleft", legend = paste("R-squared =", round(r2_positive, 3)), bty = "n")
+
+  plot(negative_df$observed_theta, negative_df$predicted_theta,
+       main = "Negative Dependence",
+       xlab = expression(paste("Observed ", theta[Frank])),
+       ylab = expression(paste("Predicted ", theta[Frank])),
+       pch = 19, col = rgb(0.7, 0, 0, 0.5), cex = 1.2,
+       xlim = range(c(negative_df$observed_theta, negative_df$predicted_theta)),
+       ylim = range(c(negative_df$observed_theta, negative_df$predicted_theta))
+  )
+  abline(0, 1, col = "red", lwd = 2, lty = 2)
+  legend("topleft", legend = paste("R-squared =", round(r2_negative, 3)), bty = "n")
+
+  dev.off()
+
+  par(mfrow = c(1, 1))
+}
+
+
+```
+
+
+## 15. Key References
+
+- Nelsen, R.B. (2006). *An Introduction to Copulas* (2nd ed.). Springer.
+- Joe, H. (2014). *Dependence Modeling with Copulas*. CRC Press.
+- Ouarda, T.B.M.J., et al. (2008). Regional low-flow frequency analysis using residual kriging. *Journal of Hydrology*, 349(1-2), 31-42.
+- Parajka, J., et al. (2005). A comparison of regionalisation methods for catchment model parameters. *Hydrology and Earth System Sciences*, 9(3), 157-171.
+- Shepard, D. (1968). A two-dimensional interpolation function for irregularly-spaced data. *Proceedings of the 1968 23rd ACM National Conference*, 517-524.
+- Genest, C. (1987). Frank's family of bivariate distributions. *Biometrika*, 74(3), 549-555.

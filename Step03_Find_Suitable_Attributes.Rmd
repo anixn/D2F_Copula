@@ -1,0 +1,403 @@
+---
+title: "Find the optimum catchment catchment attributes for further analysis"
+author: "Ankit Deshmukh"
+date: "January 19, 2026"
+modified: 02 February 2026
+---
+
+## Methodology to finalzie the suitable catchments for the study:
+
+200+ Catchment Attributes, 1000+ Catchments
+         ↓
+[1] Near-Zero Variance Filter
+         ↓
+[2] Correlation Analysis (|r| > 0.85)
+         ↓
+[3] VIF Analysis (Remove VIF > 10 iteratively)
+         ↓
+[4] Boruta Algorithm (All-Relevant Selection)
+         ↓
+[5] Random Forest Importance Ranking
+         ↓
+[6] Recursive Feature Elimination (Optimal Subset)
+         ↓
+[7] Cross-Validation & Model Comparison
+         ↓
+[8] Test Set Validation & Interpretation
+         ↓
+Final Selected Features for ML/Regression
+
+## library and data
+```{r}
+library(tidyverse)
+library(caret)
+library(Boruta)
+library(randomForest)
+library(car)
+library(corrplot)
+
+# load("./01_analysis/q_1688_qdf.RData")
+# load("./02_output/D2F_analysis.RData")
+sel_cats <- read_csv("./02_output/Step02_D2F_suitable.csv")
+attr_data <- read.csv("./01_analysis/HYSETS_Attributes_Caravan.csv")
+```
+
+## Getting the catchment characteristics out ===================================
+```{r}
+index <- gsub("hysets_", "", attr_data$gauge_id) %in% sel_cats$Basin_ID
+catchment_data <- attr_data[index, -which(colnames(attr_data) %in% c("gauge_name", "country"))]
+```
+
+## Remove or impute missing values
+```{r}
+# Check for missing values
+missing_summary <- catchment_data %>%
+  summarise_all(~ sum(is.na(.)))
+
+# Remove or impute missing values
+catchment_data_clean <- catchment_data %>%
+  drop_na() # or use imputation methods
+```
+
+## Initial Filtering: Remove Near-Zero Variance Features
+```{r}
+# Near-zero variance
+nzv <- nearZeroVar(catchment_data_clean, saveMetrics = TRUE)
+
+# % of zeros (numeric only)
+zero_pct <- sapply(catchment_data_clean, function(x) {
+  if (is.numeric(x)) mean(x == 0, na.rm = TRUE) * 100 else 0
+})
+
+# Remove columns
+catchment_data_filtered <- catchment_data_clean[
+  ,
+  !(nzv$nzv | zero_pct > 20)
+]
+```
+
+##  Correlation Matrix Analysis
+```{r}
+# Calculate correlation matrix
+cor_matrix <- cor(catchment_data_filtered[, -1]) # Exclude response variable
+
+# Visualize correlation matrix
+corrplot(cor_matrix,
+  method = "color", type = "upper",
+  order = "hclust", tl.cex = 0.6
+)
+
+# Identify highly correlated pairs (|r| > 0.85)
+high_cor <- findCorrelation(cor_matrix,
+  cutoff = 0.85,
+  names = TRUE, exact = TRUE
+)
+cat("Highly correlated features to consider removing:\n", high_cor, "\n")
+```
+
+## Based on correlation analysis removing catchment based on criteria:
+ ============================================================================
+ DECISION CRITERIA FOR REMOVAL:
+ 1. Keep annual/seasonal aggregates over individual months (more general)
+ 2. Keep widely-used indices over uncommon ones (more explainable)
+ 3. Remove redundant spatial aggregations (smj, smx, smn when sav exists)
+ 4. Keep standard FAO methods and CAMELS-compatible variables
+ 5. Prefer physically meaningful over statistical indices
+ ============================================================================
+
+```{r}
+# Attributes to REMOVE (uncommon, less general, less explainable)
+attributes_to_remove <- c(
+  "aet_mm_s01", "aet_mm_s03", "aet_mm_s04", "aet_mm_s05", "aet_mm_s06", "aet_mm_s07", "aet_mm_s08", "aet_mm_s09", "aet_mm_s10", "aet_mm_s11", "aet_mm_s12", "ari_ix_sav", "aridity_FAO_PM", "cls_cl_smj", "clz_cl_smj", "cmi_ix_s01", "cmi_ix_s02", "cmi_ix_s03", "cmi_ix_s04", "cmi_ix_s05", "cmi_ix_s07", "cmi_ix_s10", "cmi_ix_s11", "cmi_ix_s12", "cmi_ix_syr", "dis_m3_pmx", "dis_m3_pyr", "ele_mt_smn", "gdp_ud_ssu", "hft_ix_s09", "hft_ix_s93", "moisture_index_FAO_PM", "nli_ix_sav", "pet_mean_FAO_PM", "pet_mm_s01", "pet_mm_s02", "pet_mm_s03", "pet_mm_s04", "pet_mm_s05", "pet_mm_s06", "pet_mm_s08", "pet_mm_s09", "pet_mm_s10", "pet_mm_s11", "pet_mm_s12", "pre_mm_s01", "pre_mm_s03", "pre_mm_s04", "pre_mm_s05", "pre_mm_s06", "pre_mm_s07", "pre_mm_s08", "pre_mm_s09", "pre_mm_s10", "pre_mm_s11", "pre_mm_s12", "rdd_mk_sav", "riv_tc_usu", "snw_pc_s01", "snw_pc_s02", "snw_pc_s03", "snw_pc_s12", "swc_pc_s01", "swc_pc_s02", "swc_pc_s04", "swc_pc_s05", "swc_pc_s06", "swc_pc_s07", "swc_pc_s08", "swc_pc_s09", "swc_pc_s10", "swc_pc_s11", "swc_pc_s12", "tec_cl_smj", "tmp_dc_s01", "tmp_dc_s02", "tmp_dc_s03", "tmp_dc_s04", "tmp_dc_s05", "tmp_dc_s06", "tmp_dc_s07", "tmp_dc_s08", "tmp_dc_s09", "tmp_dc_s10", "tmp_dc_s11", "tmp_dc_s12", "tmp_dc_smn", "tmp_dc_smx"
+)
+
+# Apply removal
+final_attributes <- setdiff(colnames(catchment_data_filtered), attributes_to_remove)
+
+catchment_data_filtered <- catchment_data_filtered[, final_attributes]
+```
+
+# Variance Inflation Factor (VIF) Analysis
+```{r}
+# Fit initial linear model
+initial_model <- lm(p_mean ~ ., data = catchment_data_filtered[, -1])
+
+# Calculate VIF for all predictors
+vif_values <- car::vif(initial_model)
+
+# Create VIF dataframe
+vif_df <- data.frame(
+  Variable = names(vif_values),
+  VIF = vif_values
+) %>% arrange(desc(VIF))
+
+# Iteratively remove variables with VIF > 10
+remove_high_vif <- function(data, threshold = 10) {
+  repeat {
+    model <- lm(p_mean ~ ., data = data)
+    vif_vals <- car::vif(model)
+    max_vif <- max(vif_vals)
+
+    if (max_vif > threshold) {
+      remove_var <- names(which.max(vif_vals))
+      cat("Removing", remove_var, "with VIF =", max_vif, "\n")
+      data <- data[, !names(data) %in% remove_var]
+    } else {
+      break
+    }
+  }
+  return(data)
+}
+
+catchment_data_vif <- remove_high_vif(catchment_data_filtered[, -1], threshold = 10)
+```
+
+## check the VIF is correct
+```{r}
+initial_model <- lm(p_mean ~ ., data = catchment_data_vif)
+vif_values <- car::vif(initial_model)
+```
+
+##  Feature Importance Ranking
+```{r}
+library(Boruta)
+# Prepare data
+X <- catchment_data_vif %>% dplyr::select(-p_mean)
+y <- catchment_data_vif$p_mean
+
+# Run Boruta algorithm
+set.seed(1234)
+boruta_output <- Boruta(X, y,
+  doTrace = 2,
+  maxRuns = 100,
+  pValue = 0.05
+)
+
+# Print results
+print(boruta_output)
+
+# Plot feature importance
+pdf(file = "./02_output/Step03_Boruta_output.pdf", width = 16, height = 10)
+plot(boruta_output, las = 2, cex.axis = 0.7)
+dev.off()
+
+# Get confirmed important features
+confirmed_features <- getSelectedAttributes(boruta_output,
+  withTentative = FALSE
+)
+
+# Handle tentative features with TentativeRoughFix
+boruta_final <- TentativeRoughFix(boruta_output)
+final_features <- getSelectedAttributes(boruta_final,
+  withTentative = TRUE
+)
+
+final_features <- c("gauge_id", "p_mean", final_features)
+
+catchment_data_final <- catchment_data_clean[, final_features]
+
+cat("Boruta selected", length(final_features), "features from", ncol(X), "original features\n")
+```
+
+## Re-organized the data:
+```{r}
+final_att_name <- c(
+  # 1. IDENTIFIERS
+  "gauge_id",
+  "area",
+  "area_fraction_used_for_aggregation",
+  # 2. CLIMATIC FORCING - PRECIPITATION
+  "p_mean",
+  "high_prec_dur",
+  "high_prec_freq",
+  # 3. CLIMATIC FORCING - TEMPERATURE & EVAPOTRANSPIRATION
+  "pet_mm_s07",
+  "aet_mm_s02",
+  # 4. CLIMATIC INDICES & ARIDITY
+  "aridity_ERA5_LAND",
+  "seasonality_FAO_PM",
+  "cmi_ix_s08",
+  # 5. HYDROLOGICAL RESPONSE
+  "run_mm_syr",
+  # 6. HYDROGEOLOGY & WATER AVAILABILITY
+  "gwt_cm_sav",
+  # 7. TOPOGRAPHY & SOIL PROPERTIES
+  "sgr_dk_sav",
+  "slt_pc_sav",
+  "cly_pc_sav",
+  "soc_th_sav",
+  "ero_kh_sav",
+  "ppd_pk_sav",
+  # 8. LAND COVER & VEGETATION
+  "for_pc_sse",
+  "crp_pc_sse",
+  "pst_pc_sse",
+  "lka_pc_sse",
+  "pnv_cl_smj",
+  "glc_cl_smj",
+  "fec_cl_smj",
+  "fmh_cl_smj",
+  "tbi_cl_smj",
+  # 9. SOCIOECONOMIC & HUMAN IMPACT
+  "hdi_ix_sav",
+  "gdp_ud_sav"
+)
+
+catchment_data_final <- catchment_data_clean[, final_att_name]
+
+write.csv(catchment_data_final, file = "./02_output/Step03_selected_attibute_catbased.csv", row.names = FALSE)
+```
+
+## Plotting heatmap for final attributes
+```{r}
+M <- cor(catchment_data_final[, -1])
+P <- cor.mtest(catchment_data_final[, -1])$p
+
+VIF <- vif_values[final_att_name]
+VIF <- VIF[-c(1, 4)]
+VIF <- append(VIF, c(p_mean = NA), after = 2)
+
+
+pdf(file = "./02_output/Step03_catchment_data_final.pdf", width = 16, height = 16)
+corrplot(
+  M,
+  method = "color",
+  order = "hclust",
+  tl.cex = 0.6,
+  addCoef.col = "#5a5a5a",
+  number.cex = 0.8,
+  p.mat = P,
+  sig.level = 0.05,
+  insig = "blank"
+)
+dev.off()
+
+corrplot(
+  M,
+  method = "color",
+  order = "hclust",
+  tl.cex = 0.6,
+  addCoef.col = "#5a5a5a",
+  number.cex = 0.8,
+  p.mat = P,
+  sig.level = 0.05,
+  insig = "blank",
+  na.label.col = "#FFFFFF", # White for NA (invisible)
+  na.label.scale = 0.8,
+  cl.cex = 0.8, # Color legend size
+  cl.align.text = "c", # Center color labels
+  col = colorRampPalette(c("navy", "white", "darkred"))(200)
+)
+```
+
+
+```{r}
+# Required packages
+library(ggplot2)
+library(reshape2) # melt
+library(scales) # col_numeric
+
+# --- Inputs (assumes you already have these) ---
+# M : correlation matrix (square, rownames/colnames present)
+# P : p-value matrix same dims as M
+# If you want a reproducible test matrix, uncomment below:
+# set.seed(1); tmp <- matrix(rnorm(100),10,10); M <- cor(tmp); P <- matrix(runif(100,0,0.1),10,10); diag(P) <- 0
+
+stopifnot(all(dim(M) == dim(P)))
+stopifnot(!is.null(rownames(M)))
+
+# --- 1) get hierarchical order like corrplot(order="hclust") ---
+dist_mat <- as.dist(1 - M) # distance = 1 - correlation
+hc <- hclust(dist_mat)
+ord <- hc$order
+ord_names <- rownames(M)[ord]
+
+# --- 2) tidy the matrices ---
+df <- reshape2::melt(M, varnames = c("Var1", "Var2"), value.name = "r")
+df$p <- as.vector(P)
+
+# set factor ordering so ggplot follows clustering
+df$Var1 <- factor(df$Var1, levels = ord_names)
+df$Var2 <- factor(df$Var2, levels = ord_names)
+
+# --- 3) significance handling and labels ---
+sig_level <- 0.05
+# label: show number only if significant (or change condition)
+df$label <- ifelse(is.na(df$p) | df$p > sig_level, "", sprintf("%.2f", df$r))
+
+# mask fill for non-significant cells (this produces blank/white tiles for insig)
+df$plot_r <- ifelse(is.na(df$p) | df$p > sig_level, NA, df$r)
+
+# --- 4) color palette and text contrast logic ---
+pal <- colorRampPalette(c("navy", "white", "darkred"))(200)
+fill_mapper <- scales::col_numeric(pal, domain = c(-1, 1), na.color = "white")
+
+# hex color for each cell (NA -> "white")
+df$fill_hex <- fill_mapper(df$plot_r)
+
+# luminance-based text color (white on dark fills, dark on light fills)
+hex_to_luminance <- function(hex) {
+  # accepts vector of hex (including NA) and returns luminance (NA -> NA)
+  ok <- !is.na(hex)
+  lum <- rep(NA_real_, length(hex))
+  if (any(ok)) {
+    rgb <- grDevices::col2rgb(hex[ok]) / 255
+    # relative luminance (sRGB linear approximation)
+    lum[ok] <- 0.2126 * (rgb[1, ]) + 0.7152 * (rgb[2, ]) + 0.0722 * (rgb[3, ])
+  }
+  lum
+}
+lum <- hex_to_luminance(df$fill_hex)
+# choose threshold ~0.5; tweak if you want different contrast
+df$text_col <- ifelse(is.na(df$fill_hex), "#5a5a5a", ifelse(lum < 0.5, "white", "#222222"))
+
+# --- 5) plot with ggplot2 ---
+ggplot(df, aes(x = Var2, y = Var1)) +
+  geom_tile(aes(fill = plot_r), color = "grey90", width = 0.98, height = 0.98) +
+  geom_text(aes(label = label, color = text_col), size = 3.2) +
+  scale_fill_gradientn(colors = pal, limits = c(-1, 1), na.value = "white", name = "r") +
+  scale_color_identity() + # use the colors provided in data
+  scale_y_discrete(limits = rev(levels(df$Var1))) + # so (1,1) sits top-left like corrplot
+  coord_fixed() + # keep squares square
+  theme_minimal(base_size = 12) +
+  theme(
+    axis.title = element_blank(),
+    panel.grid = element_blank(),
+    axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1, size = 9),
+    axis.text.y = element_text(size = 9),
+    legend.title = element_text(size = 10),
+    legend.text = element_text(size = 9)
+  ) +
+  labs(title = "Correlation matrix (hclust order); non-significant blanked (p > 0.05)")
+```
+| Original Variable                           | Abbreviation |
+|---------------------------------------------|--------------|
+| p_mean                                      | PMEAN        |
+| run_mm_syr                                  | RUNSYR       |
+| soc_th_sav                                  | SOCTHS       |
+| for_pc_sse                                  | FORPCS       |
+| hdi_ix_sav                                  | HDIXSV       |
+| gdp_ud_sav                                  | GDPUDS       |
+| cmi_ix_s08                                  | CMI08        |
+| ppd_pk_sav                                  | PPDPKS       |
+| area_fraction_used_for_aggregation          | AFRAGG       |
+| lka_pc_sse                                  | LKAPCS       |
+| seasonality_FAO_PM                          | SEAFAO       |
+| high_prec_dur                               | HPDUR        |
+| gwt_cm_sav                                  | GWTCMS       |
+| sgr_dk_sav                                  | SGRDKS       |
+| area                                        | AREA         |
+| pst_pc_sse                                  | PSTPCS       |
+| tbi_cl_smj                                  | TBICLS       |
+| ero_kh_sav                                  | EROKHS       |
+| cly_pc_sav                                  | CLYPCS       |
+| slt_pc_sav                                  | SLTPCS       |
+| crp_pc_sse                                  | CRPPCS       |
+| pnv_cl_smj                                  | PNVCLS       |
+| glc_cl_smj                                  | GLCCLS       |
+| aridity_ERA5_LAND                           | ARERL        |
+| high_prec_freq                              | HPFRQ        |
+| pet_mm_s07                                  | PET07        |
+| fmh_cl_smj                                  | FMHCLS       |
+| aet_mm_s02                                  | AET02        |
+| fec_cl_smj                                  | FECCLS       |

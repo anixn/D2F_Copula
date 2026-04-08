@@ -1,0 +1,628 @@
+---
+title: "Step 7: Copula GOF and ROC Analysis"
+subtitle: "Cramer-von Mises, Anderson-Darling, and AUC for Robust Regression vs Hybrid k-NN"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.align = "center",
+  fig.width = 8,
+  fig.height = 5,
+  dpi = 300
+)
+set.seed(4334)
+```
+
+# Overview and objectives
+
+This notebook extends the existing drought-to-flood copula regionalization workflow by adding two manuscript-critical validation components. First, it computes basin-level copula goodness-of-fit for all three Archimedean families, namely Gumbel, Clayton, and Frank, using Cramer-von Mises and Anderson-Darling type statistics. Second, it provides a reproducible ROC and AUC framework for both regionalization methods, namely robust regression and hybrid k-NN, so that discrimination skill can be discussed more rigorously in the Results and Discussion sections.
+
+The logic of event extraction, prewhitening, and pseudo-observation construction is aligned with the workflow used in `Step02_Pre_Copula_Diag_1`. The ROC section is written to integrate with your event-level validation table once you provide or generate the CARAVAN-based binary outcome file.
+
+# Required packages
+
+```{r packages}
+required_pkgs <- c(
+  "Rcpp", "dplyr", "tidyr", "purrr", "tibble", "readr", "stringr",
+  "lubridate", "copula", "gofCopula", "pROC", "ggplot2"
+)
+
+for (pkg in required_pkgs) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    install.packages(pkg)
+  }
+  library(pkg, character.only = TRUE)
+}
+
+cat("All packages loaded successfully.\n")
+```
+
+# Paths and existing inputs
+
+```{r paths}
+path_q_rdata <- "./02_output/Step01_q_1688_qdf.RData"
+path_d2f_suit <- "./02_output/Step02_D2F_suitable.csv"
+
+out_dir <- "./02_output/Step7_output"
+if (!dir.exists(out_dir)) dir.create(out_dir, recursive = TRUE)
+```
+
+# Helper functions for D2F reconstruction
+
+## Extract drought events
+
+```{r helper-drought}
+extract_droughts <- function(q_series, min_duration = 10L, percentile_threshold = 0.30) {
+  if (length(q_series) == 0L || all(is.na(q_series))) {
+    return(data.frame(start = numeric(0), end = numeric(0), severity = numeric(0)))
+  }
+
+  threshold <- quantile(q_series, percentile_threshold, na.rm = TRUE)
+  below_threshold <- q_series < threshold
+  below_threshold[is.na(below_threshold)] <- FALSE
+
+  events_idx <- rle(below_threshold)
+  csum_idx <- cumsum(events_idx$lengths)
+
+  droughts <- list()
+  current_idx <- 1L
+
+  for (i in seq_along(events_idx$values)) {
+    if (events_idx$values[i] && events_idx$lengths[i] >= min_duration) {
+      start_idx <- current_idx
+      end_idx <- csum_idx[i]
+      q_segment <- q_series[start_idx:end_idx]
+
+      if (length(q_segment) > 0L && !all(is.na(q_segment))) {
+        severity <- sum(pmax(0, threshold - q_segment), na.rm = TRUE)
+        if (severity > 0) {
+          droughts[[length(droughts) + 1L]] <- c(
+            start = start_idx,
+            end = end_idx,
+            severity = severity
+          )
+        }
+      }
+    }
+    current_idx <- csum_idx[i] + 1L
+  }
+
+  if (length(droughts) == 0L) {
+    return(data.frame(start = numeric(0), end = numeric(0), severity = numeric(0)))
+  }
+
+  as.data.frame(do.call(rbind, droughts))
+}
+```
+
+## Extract flood events
+
+```{r helper-flood}
+extract_floods <- function(q_series, dates_q, percentile_threshold = 0.40) {
+  if (length(q_series) == 0L || all(is.na(q_series))) {
+    return(data.frame(start = numeric(0), end = numeric(0), magnitude = numeric(0)))
+  }
+
+  year_labels <- lubridate::year(dates_q)
+  if (length(unique(year_labels)) < 2L) {
+    return(data.frame(start = numeric(0), end = numeric(0), magnitude = numeric(0)))
+  }
+
+  annual_maxima <- tapply(q_series, year_labels, max, na.rm = TRUE)
+  threshold <- quantile(annual_maxima, percentile_threshold, na.rm = TRUE)
+
+  above_threshold <- q_series > threshold
+  above_threshold[is.na(above_threshold)] <- FALSE
+
+  events_idx <- rle(above_threshold)
+  csum_idx <- cumsum(events_idx$lengths)
+
+  floods <- list()
+  current_idx <- 1L
+
+  for (i in seq_along(events_idx$values)) {
+    if (events_idx$values[i] && events_idx$lengths[i] >= 1L) {
+      start_idx <- current_idx
+      end_idx <- csum_idx[i]
+      q_segment <- q_series[start_idx:end_idx]
+
+      if (length(q_segment) > 0L && !all(is.na(q_segment))) {
+        magnitude <- max(q_segment, na.rm = TRUE)
+        if (is.finite(magnitude)) {
+          floods[[length(floods) + 1L]] <- c(
+            start = start_idx,
+            end = end_idx,
+            magnitude = magnitude
+          )
+        }
+      }
+    }
+    current_idx <- csum_idx[i] + 1L
+  }
+
+  if (length(floods) == 0L) {
+    return(data.frame(start = numeric(0), end = numeric(0), magnitude = numeric(0)))
+  }
+
+  as.data.frame(do.call(rbind, floods))
+}
+```
+
+## Link droughts to subsequent floods
+
+```{r helper-link}
+link_droughts_to_floods <- function(droughts, floods, max_lag_days = 90L) {
+  if (nrow(droughts) == 0L || nrow(floods) == 0L) {
+    return(data.frame(
+      severity = numeric(0),
+      transition_days = numeric(0),
+      flood_magnitude = numeric(0),
+      drought_end_idx = numeric(0)
+    ))
+  }
+
+  d2f_pairs <- list()
+
+  for (d_idx in seq_len(nrow(droughts))) {
+    drought_end <- droughts$end[d_idx]
+    drought_severity <- droughts$severity[d_idx]
+
+    valid_floods <- floods[
+      floods$start >= drought_end &
+        floods$start <= drought_end + max_lag_days, ,
+      drop = FALSE
+    ]
+
+    if (nrow(valid_floods) > 0L) {
+      first_flood <- valid_floods[which.min(valid_floods$start), , drop = FALSE]
+      transition_days <- first_flood$start - drought_end
+
+      d2f_pairs[[length(d2f_pairs) + 1L]] <- c(
+        severity = drought_severity,
+        transition_days = transition_days,
+        flood_magnitude = first_flood$magnitude,
+        drought_end_idx = drought_end
+      )
+    }
+  }
+
+  if (length(d2f_pairs) == 0L) {
+    return(data.frame(
+      severity = numeric(0),
+      transition_days = numeric(0),
+      flood_magnitude = numeric(0),
+      drought_end_idx = numeric(0)
+    ))
+  }
+
+  res <- as.data.frame(do.call(rbind, d2f_pairs))
+  res$severity <- as.numeric(res$severity)
+  res$transition_days <- as.numeric(res$transition_days)
+  res$flood_magnitude <- as.numeric(res$flood_magnitude)
+  res$drought_end_idx <- as.numeric(res$drought_end_idx)
+  res
+}
+```
+
+## Prewhitening
+
+```{r helper-prewhiten}
+prewhiten_acf <- function(series, acf_threshold = 0.30) {
+  if (length(series) < 3L) {
+    return(list(
+      acf_pre = NA_real_,
+      acf_post = NA_real_,
+      prewhitened = FALSE,
+      residuals = series,
+      phi = NA_real_,
+      n_original = length(series)
+    ))
+  }
+
+  series_clean <- na.omit(series)
+  if (length(series_clean) < 3L) {
+    return(list(
+      acf_pre = NA_real_,
+      acf_post = NA_real_,
+      prewhitened = FALSE,
+      residuals = series,
+      phi = NA_real_,
+      n_original = length(series)
+    ))
+  }
+
+  # Extract only the lag-1 autocorrelation (second element)
+  acf_lag1 <- tryCatch(
+    acf(series_clean, lag.max = 1, plot = FALSE)$acf[2],
+    error = function(e) NA_real_
+  )
+
+  if (is.na(acf_lag1) || abs(acf_lag1) < acf_threshold) {
+    return(list(
+      acf_pre = acf_lag1,
+      acf_post = NA_real_,
+      prewhitened = FALSE,
+      residuals = series,
+      phi = NA_real_,
+      n_original = length(series)
+    ))
+  }
+
+  ar1_fit <- tryCatch(
+    ar(series_clean, order.max = 1, method = "ols"),
+    error = function(e) NULL
+  )
+
+  if (is.null(ar1_fit) || length(ar1_fit$ar) == 0L) {
+    return(list(
+      acf_pre = acf_lag1,
+      acf_post = NA_real_,
+      prewhitened = FALSE,
+      residuals = series,
+      phi = NA_real_,
+      n_original = length(series)
+    ))
+  }
+
+  phi <- ar1_fit$ar
+  residuals_clean <- numeric(length(series_clean))
+  residuals_clean <- NA_real_
+
+  for (i in 2:length(series_clean)) {
+    residuals_clean[i] <- series_clean[i] - phi * series_clean[i - 1]
+  }
+
+  residuals_final <- residuals_clean[!is.na(residuals_clean)]
+
+  # Extract lag-1 autocorrelation of residuals
+  acf_post <- tryCatch(
+    acf(residuals_final, lag.max = 1, plot = FALSE)$acf[2],
+    error = function(e) NA_real_
+  )
+
+  residuals_full <- rep(NA_real_, length(series))
+  residuals_full[!is.na(series)] <- c(NA_real_, residuals_final)
+
+  list(
+    acf_pre = acf_lag1,
+    acf_post = acf_post,
+    prewhitened = TRUE,
+    residuals = residuals_full,
+    phi = phi,
+    n_original = length(series)
+  )
+}
+```
+
+## Transform to uniform marginals
+
+```{r helper-uniform}
+pairs_to_uniform <- function(d2f_pairs) {
+  n <- nrow(d2f_pairs)
+
+  if (n == 0L) {
+    return(data.frame(uS = numeric(0), uD = numeric(0)))
+  }
+
+  if (n == 1L) {
+    return(data.frame(uS = 0.5, uD = 0.5))
+  }
+
+  f_severity <- ecdf(d2f_pairs$severity)
+  f_transition <- ecdf(d2f_pairs$transition_days)
+
+  u_severity <- f_severity(d2f_pairs$severity)
+  u_transition <- f_transition(d2f_pairs$transition_days)
+
+  u_severity <- (u_severity * (n - 1) + 1) / (n + 1)
+  u_transition <- (u_transition * (n - 1) + 1) / (n + 1)
+
+  data.frame(uS = u_severity, uD = u_transition)
+}
+```
+
+## Basin-level D2F reconstruction
+
+```{r helper-basin}
+build_copula_data_for_basin <- function(
+    q_series,
+    dates_q,
+    drought_percentile = 0.30,
+    drought_min_duration = 10L,
+    flood_percentile = 0.40,
+    flood_lag_days = 90L,
+    acf_threshold = 0.30) {
+  droughts <- extract_droughts(
+    q_series,
+    min_duration = drought_min_duration,
+    percentile_threshold = drought_percentile
+  )
+
+  floods <- extract_floods(
+    q_series,
+    dates_q = dates_q,
+    percentile_threshold = flood_percentile
+  )
+
+  d2f_pairs <- link_droughts_to_floods(
+    droughts,
+    floods,
+    max_lag_days = flood_lag_days
+  )
+
+  if (nrow(d2f_pairs) == 0L) {
+    return(list(
+      d2f_pairs = d2f_pairs,
+      d2f_pw = d2f_pairs,
+      u_mat = data.frame(uS = numeric(0), uD = numeric(0))
+    ))
+  }
+
+  acf_severity <- prewhiten_acf(d2f_pairs$severity, acf_threshold = acf_threshold)
+  acf_transition <- prewhiten_acf(d2f_pairs$transition_days, acf_threshold = acf_threshold)
+
+  if (acf_severity$prewhitened && acf_transition$prewhitened) {
+    start_idx <- 2L
+    n_original <- nrow(d2f_pairs)
+
+    severity_pw <- na.omit(acf_severity$residuals)
+    transition_pw <- na.omit(acf_transition$residuals)
+
+    min_len <- min(length(severity_pw), length(transition_pw))
+
+    if (min_len >= 2L) {
+      d2f_pw <- data.frame(
+        severity = severity_pw[1:min_len],
+        transition_days = transition_pw[1:min_len],
+        flood_magnitude = d2f_pairs$flood_magnitude[start_idx:(start_idx + min_len - 1)],
+        drought_end_idx = d2f_pairs$drought_end_idx[start_idx:(start_idx + min_len - 1)]
+      )
+    } else {
+      d2f_pw <- d2f_pairs
+    }
+  } else {
+    d2f_pw <- d2f_pairs
+  }
+
+  u_mat <- pairs_to_uniform(d2f_pw)
+
+  list(
+    d2f_pairs = d2f_pairs,
+    d2f_pw = d2f_pw,
+    u_mat = u_mat
+  )
+}
+```
+
+# Load streamflow and suitable basins
+```{r load-data}
+load(path_q_rdata)
+
+# Separate the dates column from the streamflow matrix to prevent index shifting
+dates_q <- mat_q_save[["dates"]]
+q_data <- mat_q_save[, -which(colnames(mat_q_save) == "dates"), drop = FALSE]
+basin_ids <- colnames(q_data)
+
+suitable <- readr::read_csv(path_d2f_suit, show_col_types = FALSE)
+
+strip_leading_zeros <- function(x) {
+  sub("^0+", "", x)
+}
+
+valid_basin_ids <- basin_ids[strip_leading_zeros(basin_ids) %in% strip_leading_zeros(suitable$Basin_ID)]
+
+cat("Number of suitable basins available for GOF analysis:", length(valid_basin_ids), "\n")
+```
+
+
+# Copula GOF testing for Gumbel, Clayton, and Frank
+
+The `gofCopula` package provides empirical-copula-based Cramer-von Mises tests and Archimedean goodness-of-fit procedures that can be used for Anderson-Darling type assessment of fitted copulas.d
+
+## GOF wrapper for one basin
+```{r gof-wrapper}
+run_gof_for_basin <- function(
+    basin_id,
+    drought_percentile = 0.30,
+    drought_min_duration = 10L,
+    flood_percentile = 0.40,
+    flood_lag_days = 90L,
+    acf_threshold = 0.30,
+    M_boot = 200L) {
+  # Base empty table to return upon failure
+  empty_tbl <- tibble(
+    BasinID = basin_id,
+    copula = c("Gumbel", "Clayton", "Frank"),
+    n_pairs = NA_integer_,
+    stat_CvM = NA_real_,
+    p_CvM = NA_real_,
+    stat_AD = NA_real_,
+    p_AD = NA_real_,
+    err_msg = NA_character_
+  )
+
+  if (!basin_id %in% basin_ids) {
+    empty_tbl$err_msg <- "basin_id not found"
+    return(empty_tbl)
+  }
+
+  # Safely extract exactly the correct numeric column by name
+  q_series <- q_data[[basin_id]]
+
+  d2f_obj <- tryCatch(
+    build_copula_data_for_basin(
+      q_series = q_series,
+      dates_q = dates_q,
+      drought_percentile = drought_percentile,
+      drought_min_duration = drought_min_duration,
+      flood_percentile = flood_percentile,
+      flood_lag_days = flood_lag_days,
+      acf_threshold = acf_threshold
+    ),
+    error = function(e) NULL
+  )
+
+  if (is.null(d2f_obj)) {
+    empty_tbl$err_msg <- "build_copula_data_for_basin failed"
+    return(empty_tbl)
+  }
+
+  U <- d2f_obj$u_mat
+  n_pairs <- nrow(U)
+
+  if (n_pairs < 5L) {
+    empty_tbl$n_pairs <- n_pairs
+    empty_tbl$err_msg <- "Too few pairs"
+    return(empty_tbl)
+  }
+
+  x_mat <- as.matrix(U)
+
+  copula_objs <- list(
+    Gumbel  = copula::gumbelCopula(dim = 2),
+    Clayton = copula::claytonCopula(dim = 2),
+    Frank   = copula::frankCopula(dim = 2)
+  )
+
+  res <- lapply(names(copula_objs), function(cf_name) {
+    cop_obj <- copula_objs[[cf_name]]
+
+    # Cramer-von Mises (Sn statistic) using standard gofCopula
+    # Returns an htest list, avoiding S4 coercion errors entirely
+    cvm_res <- tryCatch(
+      copula::gofCopula(
+        copula = cop_obj, x = x_mat, N = M_boot,
+        statistic = "Sn", estim.method = "mpl", simulation = "pb"
+      ),
+      error = function(e) e
+    )
+
+    # Anderson-Darling (An statistic)
+    ad_res <- tryCatch(
+      copula::gofCopula(
+        copula = cop_obj, x = x_mat, N = M_boot,
+        statistic = "An", estim.method = "mpl", simulation = "pb"
+      ),
+      error = function(e) e
+    )
+
+    tibble(
+      BasinID  = basin_id,
+      copula   = cf_name,
+      n_pairs  = n_pairs,
+      stat_CvM = if (!inherits(cvm_res, "error")) as.numeric(cvm_res$statistic) else NA_real_,
+      p_CvM    = if (!inherits(cvm_res, "error")) as.numeric(cvm_res$p.value) else NA_real_,
+      stat_AD  = if (!inherits(ad_res, "error")) as.numeric(ad_res$statistic) else NA_real_,
+      p_AD     = if (!inherits(ad_res, "error")) as.numeric(ad_res$p.value) else NA_real_,
+      err_msg  = if (inherits(cvm_res, "error")) conditionMessage(cvm_res) else NA_character_
+    )
+  })
+
+  bind_rows(res)
+}
+```
+
+## Run GOF over all basins
+
+```{r gof-run, cache=TRUE}
+M_boot <- 500L
+
+all_gof <- purrr::map_dfr(
+  valid_basin_ids,
+  ~ run_gof_for_basin(
+    basin_id = .x,
+    drought_percentile = 0.30,
+    drought_min_duration = 10L,
+    flood_percentile = 0.40,
+    flood_lag_days = 90L,
+    acf_threshold = 0.30,
+    M_boot = M_boot
+  )
+)
+
+all_gof <- all_gof %>%
+  mutate(
+    adequate_CvM = !is.na(p_CvM) & p_CvM >= 0.05,
+    adequate_AD = !is.na(p_AD) & p_AD >= 0.05,
+    adequate_both = adequate_CvM & adequate_AD
+  )
+
+readr::write_csv(all_gof, file.path(out_dir, "Step7_CopulaGOF_allBasins.csv"))
+
+dplyr::glimpse(all_gof)
+```
+
+## Summarize adequacy by copula family
+
+```{r gof-summary}
+summary_by_copula <- all_gof %>%
+  group_by(copula) %>%
+  summarise(
+    n_basins = n(),
+    n_adequate_CvM = sum(adequate_CvM, na.rm = TRUE),
+    n_adequate_AD = sum(adequate_AD, na.rm = TRUE),
+    n_adequate_both = sum(adequate_both, na.rm = TRUE),
+    pct_adequate_CvM = 100 * n_adequate_CvM / n_basins,
+    pct_adequate_AD = 100 * n_adequate_AD / n_basins,
+    pct_adequate_both = 100 * n_adequate_both / n_basins,
+    mean_p_CvM = mean(p_CvM, na.rm = TRUE),
+    mean_p_AD = mean(p_AD, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(copula)
+
+knitr::kable(
+  summary_by_copula,
+  digits = 3,
+  caption = "Copula adequacy summary by family based on Cramer-von Mises and Anderson-Darling tests."
+)
+
+readr::write_csv(
+  summary_by_copula,
+  file.path(out_dir, "Step7_CopulaGOF_summary_byFamily.csv")
+)
+```
+
+## Optional visualization of GOF adequacy
+
+```{r gof-plot}
+gof_plot_df <- summary_by_copula %>%
+  select(copula, pct_adequate_CvM, pct_adequate_AD, pct_adequate_both) %>%
+  pivot_longer(
+    cols = starts_with("pct_"),
+    names_to = "metric",
+    values_to = "percent"
+  ) %>%
+  mutate(
+    metric = recode(
+      metric,
+      pct_adequate_CvM = "Adequate by CvM",
+      pct_adequate_AD = "Adequate by AD",
+      pct_adequate_both = "Adequate by both"
+    )
+  )
+
+ggplot(gof_plot_df, aes(x = copula, y = percent, fill = metric)) +
+  geom_col(position = "dodge", color = "black", linewidth = 0.3) +
+  theme_bw() +
+  labs(
+    title = "Copula adequacy rates by family",
+    x = "Copula family",
+    y = "Adequate basins (%)",
+    fill = "Criterion"
+  )
+
+ggsave(
+  filename = file.path(out_dir, "Step7_CopulaGOF_AdequacyRates.png"),
+  width = 9,
+  height = 5,
+  dpi = 300
+)
+```
+
+```{r}
+content
+```

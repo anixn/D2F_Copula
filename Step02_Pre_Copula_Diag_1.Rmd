@@ -1,0 +1,1071 @@
+---
+title: "Drought-to-Flood (D2F) Extraction for Copula Regionalization"
+author: "Ankit Deshmukh"
+date: "January 19, 2026"
+---
+
+```{r setup, include=FALSE}
+# Check and install required packages
+required_packages <- c("lubridate", "copula", "tools")
+
+for (pkg in required_packages) {
+  if (!require(pkg, character.only = TRUE)) {
+    install.packages(pkg)
+    library(pkg, character.only = TRUE)
+  }
+}
+
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+library(lubridate)
+library(copula)
+set.seed(4334)
+```
+
+# 1. Load Streamflow Data
+
+```{r load-data}
+data_path <- file.path("./02_output/", "Step01_q_1688_qdf.RData")
+load(data_path)
+
+Q <- mat_q_save[, c(-1)]
+colnames(Q) <- catnames
+
+n_basins <- length(catnames)
+basin_ids <- catnames
+dates <- mat_q_save$dates
+
+cat(
+  "Data loaded: ", n_basins, "basins, ",
+  format(min(dates), "%Y-%m-%d"), "to",
+  format(max(dates), "%Y-%m-%d"), "\n"
+)
+```
+
+# 2. Parameter Configuration
+
+```{r parameters}
+# Relaxed criteria for regionalization
+drought_percentile <- 0.20 # 30th percentile
+drought_min_duration <- 10 # days
+flood_percentile <- 0.40 # 40th percentile of annual maxima
+flood_lag_days <- 120 # transition window
+min_pairs_criterion <- 15 # minimum D2F pairs per basin
+acf_threshold <- 0.30 # autocorrelation threshold for prewhitening
+p_value_threshold <- 0.15 # significance threshold for Kendall's tau
+```
+
+"We employed a significance threshold of α = 0.20 for testing Kendall's tau to determine basin inclusion in the regionalization framework. This relaxed criterion is justified by: (1) the limited number of drought-to-flood transition pairs per basin (n = 15–50), which reduces statistical power; (2) the presence of serial correlation in hydrological time series, which requires prewhitening and affects significance testing (Yue et al., 2002); and (3) the need to maximize basin sample size for robust copula parameter regionalization while avoiding excessive Type II errors (rejecting suitable basins) that would compromise regional pooling (Oudin et al., 2008; Pool et al., 2019). This threshold aligns with established practices in copula-based hydrological frequency analysis (Genest & Favre, 2007; Salvadori & De Michele, 2004)."
+
+# 3. Extract Drought Events
+
+```{r extract-droughts}
+extract_droughts <- function(q_series, min_duration = 10,
+                             percentile_threshold = 0.30) {
+  # Validate input
+  if (length(q_series) == 0 || all(is.na(q_series))) {
+    return(data.frame(
+      start = numeric(0),
+      end = numeric(0),
+      severity = numeric(0)
+    ))
+  }
+
+  # Calculate threshold
+  threshold <- quantile(q_series, percentile_threshold, na.rm = TRUE)
+  below_threshold <- q_series < threshold
+  below_threshold[is.na(below_threshold)] <- FALSE
+
+  # Identify drought events
+  events_idx <- rle(below_threshold)
+  cumsum_idx <- cumsum(events_idx$lengths)
+  droughts <- list()
+  current_idx <- 1
+
+  for (i in seq_along(events_idx$values)) {
+    if (events_idx$values[i] && events_idx$lengths[i] >= min_duration) {
+      start_idx <- current_idx
+      end_idx <- cumsum_idx[i]
+
+      q_segment <- q_series[start_idx:end_idx]
+
+      if (length(q_segment) > 0 && !all(is.na(q_segment))) {
+        severity <- sum(pmax(0, threshold - q_segment), na.rm = TRUE)
+
+        if (severity > 0) {
+          droughts[[length(droughts) + 1]] <- c(
+            start = start_idx,
+            end = end_idx,
+            severity = severity
+          )
+        }
+      }
+    }
+    current_idx <- cumsum_idx[i] + 1
+  }
+
+  if (length(droughts) == 0) {
+    return(data.frame(
+      start = numeric(0),
+      end = numeric(0),
+      severity = numeric(0)
+    ))
+  }
+
+  as.data.frame(do.call(rbind, droughts))
+}
+```
+
+# 4. Extract Flood Events
+
+```{r extract-floods}
+extract_floods <- function(q_series, dates_q,
+                           percentile_threshold = 0.40) {
+  # Validate input
+  if (length(q_series) == 0 || all(is.na(q_series))) {
+    return(data.frame(
+      start = numeric(0),
+      end = numeric(0),
+      magnitude = numeric(0)
+    ))
+  }
+
+  # Annual maxima approach
+  year_labels <- year(dates_q)
+
+  if (length(unique(year_labels)) < 2) {
+    return(data.frame(
+      start = numeric(0),
+      end = numeric(0),
+      magnitude = numeric(0)
+    ))
+  }
+
+  annual_maxima <- tapply(q_series, year_labels, max, na.rm = TRUE)
+  threshold <- quantile(annual_maxima, percentile_threshold, na.rm = TRUE)
+
+  above_threshold <- q_series > threshold
+  above_threshold[is.na(above_threshold)] <- FALSE
+
+  events_idx <- rle(above_threshold)
+  cumsum_idx <- cumsum(events_idx$lengths)
+  floods <- list()
+  current_idx <- 1
+
+  for (i in seq_along(events_idx$values)) {
+    if (events_idx$values[i] && events_idx$lengths[i] >= 1) {
+      start_idx <- current_idx
+      end_idx <- cumsum_idx[i]
+
+      q_segment <- q_series[start_idx:end_idx]
+
+      if (length(q_segment) > 0 && !all(is.na(q_segment))) {
+        magnitude <- max(q_segment, na.rm = TRUE)
+
+        if (is.finite(magnitude)) {
+          floods[[length(floods) + 1]] <- c(
+            start = start_idx,
+            end = end_idx,
+            magnitude = magnitude
+          )
+        }
+      }
+    }
+    current_idx <- cumsum_idx[i] + 1
+  }
+
+  if (length(floods) == 0) {
+    return(data.frame(
+      start = numeric(0),
+      end = numeric(0),
+      magnitude = numeric(0)
+    ))
+  }
+
+  as.data.frame(do.call(rbind, floods))
+}
+```
+
+# 5. Link Droughts to Subsequent Floods
+
+```{r link-d2f}
+link_droughts_to_floods <- function(droughts, floods, max_lag_days = 90) {
+  if (nrow(droughts) == 0 || nrow(floods) == 0) {
+    return(data.frame(
+      severity = numeric(0),
+      transition_days = numeric(0),
+      flood_magnitude = numeric(0),
+      drought_end_idx = numeric(0)
+    ))
+  }
+
+  d2f_pairs <- list()
+
+  for (d_idx in seq_len(nrow(droughts))) {
+    drought_end <- droughts$end[d_idx]
+    drought_severity <- droughts$severity[d_idx]
+
+    valid_floods <- floods[
+      (floods$start > drought_end) &
+        (floods$start <= drought_end + max_lag_days),
+    ]
+
+    if (nrow(valid_floods) > 0) {
+      first_flood <- valid_floods[which.min(valid_floods$start), ]
+      transition_days <- first_flood$start - drought_end
+
+      d2f_pairs[[length(d2f_pairs) + 1]] <- c(
+        severity = drought_severity,
+        transition_days = transition_days,
+        flood_magnitude = first_flood$magnitude,
+        drought_end_idx = drought_end
+      )
+    }
+  }
+
+  if (length(d2f_pairs) == 0) {
+    return(data.frame(
+      severity = numeric(0),
+      transition_days = numeric(0),
+      flood_magnitude = numeric(0),
+      drought_end_idx = numeric(0)
+    ))
+  }
+
+  result <- as.data.frame(do.call(rbind, d2f_pairs))
+
+  # Convert to appropriate data types
+  result$severity <- as.numeric(result$severity)
+  result$transition_days <- as.numeric(result$transition_days)
+  result$flood_magnitude <- as.numeric(result$flood_magnitude)
+  result$drought_end_idx <- as.numeric(result$drought_end_idx)
+
+  result
+}
+```
+
+# 6. Compute Dependence Measures
+
+```{r dependence-measures}
+compute_dependence_measures <- function(d2f_pairs) {
+  if (nrow(d2f_pairs) < 2) {
+    return(list(
+      tau = NA,
+      rho = NA,
+      r = NA,
+      p_tau = NA,
+      n_pairs = 0
+    ))
+  }
+
+  severity <- d2f_pairs$severity
+  transition <- d2f_pairs$transition_days
+
+  # Remove any NA values
+  complete_cases <- complete.cases(severity, transition)
+  severity_clean <- severity[complete_cases]
+  transition_clean <- transition[complete_cases]
+
+  if (length(severity_clean) < 2) {
+    return(list(
+      tau = NA,
+      rho = NA,
+      r = NA,
+      p_tau = NA,
+      n_pairs = length(severity_clean)
+    ))
+  }
+
+  # Kendall's tau
+  tau_result <- tryCatch(
+    suppressWarnings(cor.test(severity_clean,
+      transition_clean,
+      method = "kendall"
+    )),
+    error = function(e) list(estimate = NA, p.value = NA)
+  )
+
+  # Spearman's rho
+  rho_result <- tryCatch(
+    suppressWarnings(cor.test(severity_clean,
+      transition_clean,
+      method = "spearman"
+    )),
+    error = function(e) list(estimate = NA, p.value = NA)
+  )
+
+  # Pearson's r
+  r_result <- tryCatch(
+    cor.test(severity_clean,
+      transition_clean,
+      method = "pearson"
+    ),
+    error = function(e) list(estimate = NA, p.value = NA)
+  )
+
+  list(
+    tau = as.numeric(tau_result$estimate),
+    rho = as.numeric(rho_result$estimate),
+    r = as.numeric(r_result$estimate),
+    p_tau = tau_result$p.value,
+    n_pairs = nrow(d2f_pairs)
+  )
+}
+```
+
+# 7. Autocorrelation & Pre-whitening
+
+```{r prewhiten-acf}
+test_and_prewhiten_autocorrelation <- function(series, threshold = 0.30) {
+  if (length(series) < 3) {
+    return(list(
+      acf_pre = NA,
+      acf_post = NA,
+      prewhitened = FALSE,
+      residuals = series,
+      phi = NA,
+      n_original = length(series)
+    ))
+  }
+
+  # Remove any NAs
+  series_clean <- na.omit(series)
+
+  if (length(series_clean) < 3) {
+    return(list(
+      acf_pre = NA,
+      acf_post = NA,
+      prewhitened = FALSE,
+      residuals = series,
+      phi = NA,
+      n_original = length(series)
+    ))
+  }
+
+  # Calculate lag-1 autocorrelation
+  acf_lag1 <- tryCatch(
+    acf(series_clean, lag.max = 1, plot = FALSE)$acf[2],
+    error = function(e) NA
+  )
+
+  if (is.na(acf_lag1) || abs(acf_lag1) <= threshold) {
+    return(list(
+      acf_pre = acf_lag1,
+      acf_post = NA,
+      prewhitened = FALSE,
+      residuals = series,
+      phi = NA,
+      n_original = length(series)
+    ))
+  }
+
+  # Fit AR(1) model
+  ar1_fit <- tryCatch(
+    ar(series_clean, order.max = 1, method = "ols"),
+    error = function(e) NULL
+  )
+
+  if (is.null(ar1_fit) || length(ar1_fit$ar) == 0) {
+    return(list(
+      acf_pre = acf_lag1,
+      acf_post = NA,
+      prewhitened = FALSE,
+      residuals = series,
+      phi = NA,
+      n_original = length(series)
+    ))
+  }
+
+  phi <- ar1_fit$ar[1]
+
+  # Calculate residuals
+  residuals_clean <- numeric(length(series_clean))
+  residuals_clean[1] <- NA
+
+  for (i in seq_len(length(series_clean))[-1]) {
+    residuals_clean[i] <- series_clean[i] - phi * series_clean[i - 1]
+  }
+
+  # Remove NA and calculate post-whitening ACF
+  residuals_final <- residuals_clean[!is.na(residuals_clean)]
+
+  if (length(residuals_final) < 2) {
+    return(list(
+      acf_pre = acf_lag1,
+      acf_post = NA,
+      prewhitened = FALSE,
+      residuals = series,
+      phi = phi,
+      n_original = length(series)
+    ))
+  }
+
+  acf_post <- tryCatch(
+    acf(residuals_final, lag.max = 1, plot = FALSE)$acf[2],
+    error = function(e) NA
+  )
+
+  # Create full residual vector aligned with original series
+  residuals_full <- rep(NA, length(series))
+  residuals_full[!is.na(series)] <- c(NA, residuals_final)
+
+  list(
+    acf_pre = acf_lag1,
+    acf_post = acf_post,
+    prewhitened = TRUE,
+    residuals = residuals_full,
+    phi = phi,
+    n_original = length(series)
+  )
+}
+```
+
+# 8. Transform to Uniform Marginals
+
+```{r uniform-marginals}
+transform_to_uniform_marginals <- function(d2f_pairs) {
+  n <- nrow(d2f_pairs)
+
+  if (n < 2) {
+    if (n == 1) {
+      return(data.frame(u_S = 0.5, u_D = 0.5))
+    } else if (n == 0) {
+      return(data.frame(u_S = numeric(0), u_D = numeric(0)))
+    }
+  }
+
+  # Calculate empirical CDFs
+  f_severity <- ecdf(d2f_pairs$severity)
+  f_transition <- ecdf(d2f_pairs$transition_days)
+
+  u_severity <- f_severity(d2f_pairs$severity)
+  u_transition <- f_transition(d2f_pairs$transition_days)
+
+  # Boundary correction to avoid 0 and 1
+  u_severity <- (u_severity * (n - 1) + 1) / (n + 1)
+  u_transition <- (u_transition * (n - 1) + 1) / (n + 1)
+
+  data.frame(u_S = u_severity, u_D = u_transition)
+}
+```
+
+# 9. Fit Copulas
+
+```{r fit-copulas}
+fit_copulas <- function(copula_data) {
+  if (nrow(copula_data) < 5) {
+    return(list(
+      theta_gumbel = NA,
+      theta_clayton = NA,
+      theta_frank = NA,
+      gumbel_aic = NA,
+      clayton_aic = NA,
+      frank_aic = NA,
+      empirical_tau = NA,
+      fit_status = "Insufficient_data",
+      error_messages = "Less than 5 observations",
+      dependence_direction = NA
+    ))
+  }
+
+  copula_matrix <- as.matrix(copula_data)
+  error_messages <- character(0)
+  fit_count <- 0
+
+  # Initialize results
+  results <- list(
+    theta_gumbel = NA,
+    theta_clayton = NA,
+    theta_frank = NA,
+    gumbel_aic = NA,
+    clayton_aic = NA,
+    frank_aic = NA,
+    empirical_tau = NA,
+    fit_status = "All_failed",
+    error_messages = "",
+    dependence_direction = "Undetermined"
+  )
+
+  # Calculate empirical Kendall's tau to check dependence direction
+  emp_tau <- tryCatch(
+    {
+      cor_val <- cor(copula_matrix, method = "kendall")[1, 2]
+      results$empirical_tau <- cor_val
+      cor_val
+    },
+    error = function(e) {
+      results$empirical_tau <- NA
+      NA
+    }
+  )
+  # Determine dependence direction
+  if (!is.na(emp_tau)) {
+    if (emp_tau > 0) {
+      results$dependence_direction <- "Positive"
+    } else if (emp_tau < 0) {
+      results$dependence_direction <- "Negative"
+    } else {
+      results$dependence_direction <- "Zero"
+    }
+  }
+
+  # --- Gumbel Copula (only for positive dependence) ---
+  if (!is.na(emp_tau) && emp_tau > 0.01) {
+    tryCatch(
+      {
+        # Use iTau for initial estimate to avoid boundary issues
+        init_theta <- iTau(gumbelCopula(dim = 2), tau = emp_tau)
+
+        # Ensure initial theta is not at boundary (1)
+        if (init_theta < 1.01) {
+          init_theta <- 1.01
+        }
+
+        gumbel_cop <- gumbelCopula(dim = 2)
+        gumbel_fit <- fitCopula(gumbel_cop,
+          data = copula_matrix,
+          method = "ml",
+          start = init_theta,
+          optim.control = list(maxit = 1000)
+        )
+
+        # Check if theta is reasonable (not at boundary)
+        if (gumbel_fit@estimate[1] >= 1.001) {
+          results$theta_gumbel <- gumbel_fit@estimate[1]
+          results$gumbel_aic <- -2 * logLik(gumbel_fit) + 2
+          fit_count <- fit_count + 1
+        } else {
+          error_messages <- c(
+            error_messages,
+            paste(
+              "Gumbel: Estimated theta (",
+              round(gumbel_fit@estimate[1], 4),
+              ") too close to boundary (1). Skipped."
+            )
+          )
+        }
+      },
+      error = function(e) {
+        error_messages <<- c(error_messages, paste("Gumbel:", e$message))
+      }
+    )
+  } else {
+    if (!is.na(emp_tau)) {
+      error_messages <- c(
+        error_messages,
+        paste(
+          "Gumbel: Skipped - empirical tau =",
+          round(emp_tau, 3),
+          "(requires τ > 0.01)"
+        )
+      )
+    } else {
+      error_messages <- c(
+        error_messages,
+        "Gumbel: Could not calculate empirical tau"
+      )
+    }
+  }
+
+  # --- Clayton Copula (only for positive dependence) ---
+  if (!is.na(emp_tau) && emp_tau > 0.01) {
+    tryCatch(
+      {
+        clayton_cop <- claytonCopula(dim = 2)
+        clayton_fit <- fitCopula(clayton_cop,
+          data = copula_matrix,
+          method = "ml",
+          optim.control = list(maxit = 1000)
+        )
+
+        # Clayton requires theta > 0
+        if (clayton_fit@estimate[1] > 0.001) {
+          results$theta_clayton <- clayton_fit@estimate[1]
+          results$clayton_aic <- -2 * logLik(clayton_fit) + 2
+          fit_count <- fit_count + 1
+        } else {
+          error_messages <- c(
+            error_messages,
+            paste(
+              "Clayton: Estimated theta (",
+              round(clayton_fit@estimate[1], 4),
+              ") too close to boundary (0). Skipped."
+            )
+          )
+        }
+      },
+      error = function(e) {
+        error_messages <<- c(error_messages, paste("Clayton:", e$message))
+      }
+    )
+  } else {
+    if (!is.na(emp_tau)) {
+      error_messages <- c(
+        error_messages,
+        paste(
+          "Clayton: Skipped - empirical tau =",
+          round(emp_tau, 3),
+          "(requires τ > 0.01)"
+        )
+      )
+    }
+  }
+
+  # --- Frank Copula (works for both positive and negative dependence) ---
+  tryCatch(
+    {
+      frank_cop <- frankCopula(dim = 2)
+      frank_fit <- fitCopula(frank_cop,
+        data = copula_matrix,
+        method = "ml",
+        optim.control = list(maxit = 1000)
+      )
+
+      results$theta_frank <- frank_fit@estimate[1]
+      results$frank_aic <- -2 * logLik(frank_fit) + 2
+      fit_count <- fit_count + 1
+    },
+    error = function(e) {
+      error_messages <<- c(error_messages, paste("Frank:", e$message))
+    }
+  )
+
+  # Update fit status based on success count
+  if (fit_count > 0) {
+    results$fit_status <- paste("Success (", fit_count, " copula(s) fitted)")
+  } else if (length(error_messages) > 0) {
+    results$fit_status <- "All_failed"
+  }
+
+  results$error_messages <- paste(error_messages, collapse = "; ")
+  return(results)
+}
+```
+
+# 10. Main Processing Loop
+
+```{r main-loop}
+basin_results_list <- vector("list", n_basins)
+diagnostic_list <- vector("list", n_basins)
+error_log <- data.frame(
+  Basin_ID = character(),
+  Error = character(),
+  stringsAsFactors = FALSE
+)
+
+cat("Processing", n_basins, "basins...\n")
+pb <- txtProgressBar(min = 0, max = n_basins, style = 3)
+
+for (basin_idx in seq_len(n_basins)) {
+  setTxtProgressBar(pb, basin_idx)
+
+  basin_id <- basin_ids[basin_idx]
+
+  tryCatch(
+    {
+      # Get basin data
+      q_basin <- Q[, basin_idx]
+
+      # Check for sufficient data
+      if (sum(!is.na(q_basin)) < 365) {
+        stop("Insufficient data (< 365 days)")
+      }
+
+      # Extract events
+      droughts <- extract_droughts(
+        q_basin,
+        min_duration = drought_min_duration,
+        percentile_threshold = drought_percentile
+      )
+
+      floods <- extract_floods(
+        q_basin,
+        dates_q = dates,
+        percentile_threshold = flood_percentile
+      )
+
+      # Link D2F events
+      if (nrow(droughts) > 0 && nrow(floods) > 0) {
+        d2f_pairs <- link_droughts_to_floods(
+          droughts,
+          floods,
+          max_lag_days = flood_lag_days
+        )
+      } else {
+        d2f_pairs <- data.frame(
+          severity = numeric(0),
+          transition_days = numeric(0),
+          flood_magnitude = numeric(0),
+          drought_end_idx = numeric(0)
+        )
+      }
+
+      # Initialize diagnostics
+      diag <- list(Basin_ID = basin_id)
+
+      # Process results if D2F pairs exist
+      if (nrow(d2f_pairs) > 0) {
+        dep_measures <- compute_dependence_measures(d2f_pairs)
+
+        # Prewhiten series
+        acf_severity <- test_and_prewhiten_autocorrelation(
+          d2f_pairs$severity,
+          threshold = acf_threshold
+        )
+
+        acf_transition <- test_and_prewhiten_autocorrelation(
+          d2f_pairs$transition_days,
+          threshold = acf_threshold
+        )
+
+        # Handle prewhitening alignment
+        if (acf_severity$prewhitened || acf_transition$prewhitened) {
+          start_idx <- 2
+          n_original <- nrow(d2f_pairs)
+
+          if (n_original >= start_idx) {
+            # Extract aligned series
+            severity_pw <- if (acf_severity$prewhitened) {
+              na.omit(acf_severity$residuals)[
+                1:min(
+                  n_original - 1,
+                  length(na.omit(acf_severity$residuals))
+                )
+              ]
+            } else {
+              d2f_pairs$severity[start_idx:n_original]
+            }
+
+            transition_pw <- if (acf_transition$prewhitened) {
+              na.omit(acf_transition$residuals)[
+                1:min(
+                  n_original - 1,
+                  length(na.omit(acf_transition$residuals))
+                )
+              ]
+            } else {
+              d2f_pairs$transition_days[start_idx:n_original]
+            }
+
+            # Ensure equal length
+            min_len <- min(length(severity_pw), length(transition_pw))
+
+            if (min_len >= 2) {
+              d2f_pairs_pw <- data.frame(
+                severity = severity_pw[1:min_len],
+                transition_days = transition_pw[1:min_len],
+                flood_magnitude = d2f_pairs$flood_magnitude[
+                  start_idx:(start_idx + min_len - 1)
+                ]
+              )
+            } else {
+              d2f_pairs_pw <- d2f_pairs
+            }
+          } else {
+            d2f_pairs_pw <- d2f_pairs
+          }
+        } else {
+          d2f_pairs_pw <- d2f_pairs
+        }
+
+        # Transform and fit copulas
+        copula_data <- transform_to_uniform_marginals(d2f_pairs_pw)
+        copula_fits <- fit_copulas(copula_data)
+
+        # Store empirical tau for diagnostics
+        diag$empirical_tau <- copula_fits$empirical_tau
+        diag$dependence_direction <- copula_fits$dependence_direction
+
+        # Inclusion decision (relaxed criteria)
+        has_tau <- !is.na(dep_measures$tau)
+        p_sig <- has_tau && dep_measures$p_tau < p_value_threshold
+        n_pairs_ok <- dep_measures$n_pairs >= min_pairs_criterion
+
+        # Additional check: require at least one copula successfully fitted
+        any_copula_fit <- !all(is.na(
+          c(
+            copula_fits$theta_gumbel,
+            copula_fits$theta_clayton,
+            copula_fits$theta_frank
+          )
+        ))
+
+        include_basin <- p_sig && n_pairs_ok && any_copula_fit
+
+        # Best copula family
+        aic_vals <- c(
+          copula_fits$gumbel_aic,
+          copula_fits$clayton_aic,
+          copula_fits$frank_aic
+        )
+        names(aic_vals) <- c("Gumbel", "Clayton", "Frank")
+
+        # Remove NA values
+        valid_aics <- aic_vals[!is.na(aic_vals)]
+
+        best_copula <- if (length(valid_aics) == 0) {
+          "Not_determined"
+        } else {
+          names(valid_aics)[which.min(valid_aics)]
+        }
+
+        # Store basin results
+        basin_results_list[[basin_idx]] <- data.frame(
+          Basin_ID = basin_id,
+          n_droughts = nrow(droughts),
+          n_floods = nrow(floods),
+          n_D2F_pairs = nrow(d2f_pairs),
+          n_D2F_pairs_pw = nrow(d2f_pairs_pw),
+          tau = dep_measures$tau,
+          rho = dep_measures$rho,
+          r = dep_measures$r,
+          p_tau = dep_measures$p_tau,
+          empirical_tau = copula_fits$empirical_tau,
+          dependence_direction = copula_fits$dependence_direction,
+          include = include_basin,
+          theta_gumbel = copula_fits$theta_gumbel,
+          theta_clayton = copula_fits$theta_clayton,
+          theta_frank = copula_fits$theta_frank,
+          copula_family = best_copula,
+          fit_status = copula_fits$fit_status,
+          acf_S_pre = acf_severity$acf_pre,
+          acf_D_pre = acf_transition$acf_pre,
+          prewhitened_S = acf_severity$prewhitened,
+          prewhitened_D = acf_transition$prewhitened,
+          stringsAsFactors = FALSE
+        )
+
+        # Store diagnostics
+        diag$n_pairs <- dep_measures$n_pairs
+        diag$p_tau <- dep_measures$p_tau
+        diag$include <- include_basin
+      } else {
+        # No D2F pairs found
+        basin_results_list[[basin_idx]] <- data.frame(
+          Basin_ID = basin_id,
+          n_droughts = nrow(droughts),
+          n_floods = nrow(floods),
+          n_D2F_pairs = 0,
+          n_D2F_pairs_pw = 0,
+          tau = NA,
+          rho = NA,
+          r = NA,
+          p_tau = NA,
+          empirical_tau = NA,
+          dependence_direction = "No_pairs",
+          include = FALSE,
+          theta_gumbel = NA,
+          theta_clayton = NA,
+          theta_frank = NA,
+          copula_family = "None",
+          fit_status = "No_pairs",
+          acf_S_pre = NA,
+          acf_D_pre = NA,
+          prewhitened_S = FALSE,
+          prewhitened_D = FALSE,
+          stringsAsFactors = FALSE
+        )
+
+        diag$include <- FALSE
+        diag$reason <- "No D2F pairs"
+      }
+
+      diagnostic_list[[basin_idx]] <- diag
+    },
+    error = function(e) {
+      # Log error
+      error_log <- rbind(
+        error_log,
+        data.frame(
+          Basin_ID = basin_id,
+          Error = as.character(e$message),
+          stringsAsFactors = FALSE
+        )
+      )
+
+      # Create placeholder for failed basin
+      basin_results_list[[basin_idx]] <- data.frame(
+        Basin_ID = basin_id,
+        n_droughts = NA,
+        n_floods = NA,
+        n_D2F_pairs = NA,
+        n_D2F_pairs_pw = NA,
+        tau = NA,
+        rho = NA,
+        r = NA,
+        p_tau = NA,
+        empirical_tau = NA,
+        dependence_direction = "Error",
+        include = FALSE,
+        theta_gumbel = NA,
+        theta_clayton = NA,
+        theta_frank = NA,
+        copula_family = "Error",
+        fit_status = paste("Error:", e$message),
+        acf_S_pre = NA,
+        acf_D_pre = NA,
+        prewhitened_S = FALSE,
+        prewhitened_D = FALSE,
+        stringsAsFactors = FALSE
+      )
+    }
+  )
+}
+
+close(pb)
+
+# Combine results
+dependence_table <- do.call(rbind, basin_results_list)
+rownames(dependence_table) <- NULL
+
+# Save error log if any errors occurred
+if (nrow(error_log) > 0) {
+  write.csv(error_log,
+    file.path("output", "processing_errors.csv"),
+    row.names = FALSE
+  )
+}
+
+cat("\nProcessing complete.\n")
+```
+
+# 11. Diagnostic Analysis
+
+```{r diagnostics}
+# Filter out basins with errors
+valid_basins_idx <- which(!is.na(dependence_table$n_D2F_pairs))
+all_pairs_basins <- valid_basins_idx[
+  dependence_table$n_D2F_pairs[valid_basins_idx] > 0
+]
+
+if (length(all_pairs_basins) > 0) {
+  cat("Basins with D2F pairs:", length(all_pairs_basins), "\n")
+  cat(
+    "Basins with p_tau <", p_value_threshold, ":",
+    sum(
+      dependence_table$p_tau[all_pairs_basins] < p_value_threshold,
+      na.rm = TRUE
+    ), "\n"
+  )
+  cat(
+    "Basins with n_pairs >=", min_pairs_criterion, ":",
+    sum(
+      dependence_table$n_D2F_pairs[all_pairs_basins] >= min_pairs_criterion,
+      na.rm = TRUE
+    ), "\n"
+  )
+}
+```
+
+# 12. Summary & Catchment Selection
+
+```{r summary-stats}
+valid_basins <- which(
+  dependence_table$include == TRUE &
+    !is.na(dependence_table$include)
+)
+
+all_pairs_basins <- which(
+  dependence_table$n_D2F_pairs > 0 &
+    !is.na(dependence_table$n_D2F_pairs)
+)
+
+cat("Total basins:", n_basins, "\n")
+cat(
+  "Basins with D2F pairs:", length(all_pairs_basins),
+  sprintf("(%.1f%%)", 100 * length(all_pairs_basins) / n_basins), "\n"
+)
+cat(
+  "Suitable for regionalization:", length(valid_basins),
+  sprintf("(%.1f%%)", 100 * length(valid_basins) / n_basins), "\n"
+)
+
+# Check dependence directions
+if (length(all_pairs_basins) > 0) {
+  pos_dep <- sum(
+    dependence_table$dependence_direction[all_pairs_basins] == "Positive",
+    na.rm = TRUE
+  )
+  neg_dep <- sum(
+    dependence_table$dependence_direction[all_pairs_basins] == "Negative",
+    na.rm = TRUE
+  )
+  zero_dep <- sum(
+    dependence_table$dependence_direction[all_pairs_basins] == "Zero",
+    na.rm = TRUE
+  )
+
+  cat("\nDependence direction in basins with D2F pairs:\n")
+  cat(
+    "  Positive (τ > 0):", pos_dep,
+    sprintf("(%.1f%%)\n", 100 * pos_dep / length(all_pairs_basins))
+  )
+  cat(
+    "  Negative (τ < 0):", neg_dep,
+    sprintf("(%.1f%%)\n", 100 * neg_dep / length(all_pairs_basins))
+  )
+  cat(
+    "  Zero (τ ≈ 0):", zero_dep,
+    sprintf("(%.1f%%)\n", 100 * zero_dep / length(all_pairs_basins))
+  )
+}
+
+if (length(all_pairs_basins) > 0 && length(valid_basins) > 0) {
+  # Basic statistics
+  n_pairs_stats <- summary(
+    dependence_table$n_D2F_pairs[all_pairs_basins]
+  )
+  tau_stats <- summary(dependence_table$tau[all_pairs_basins])
+
+  cat("\nD2F pairs per basin:\n")
+  cat(
+    "  Min:", n_pairs_stats["Min."],
+    "Median:", n_pairs_stats["Median"],
+    "Max:", n_pairs_stats["Max."], "\n"
+  )
+
+  cat("\nKendall's tau distribution:\n")
+  cat(
+    "  Min:", round(tau_stats["Min."], 3),
+    "Median:", round(tau_stats["Median"], 3),
+    "Max:", round(tau_stats["Max."], 3), "\n"
+  )
+
+  # Copula family distribution
+  copula_dist <- table(dependence_table$copula_family[valid_basins])
+
+  cat("\nCopula family distribution (selected basins):\n")
+  print(copula_dist)
+}
+```
+
+# 13. Export Results
+
+```{r export}
+# Create output directory if it doesn't exist
+if (!dir.exists("02_output")) {
+  dir.create("02_output", recursive = TRUE)
+}
+
+# Export full results
+full_results_file <- file.path(
+  "02_output", "Step02_D2F_results.csv"
+)
+write.csv(dependence_table, full_results_file, row.names = FALSE)
+
+# Export suitable catchments
+if (length(valid_basins) > 0) {
+  suitable_file <- file.path(
+    "02_output", "Step02_D2F_suitable.csv"
+  )
+  write.csv(dependence_table[valid_basins, ],
+    suitable_file,
+    row.names = FALSE
+  )
+
+  cat("\nExported:\n")
+  cat("  Full results:", full_results_file, "\n")
+  cat("  Suitable basins:", suitable_file, "\n")
+} else {
+  cat("\nNo suitable basins found.\n")
+}
+```

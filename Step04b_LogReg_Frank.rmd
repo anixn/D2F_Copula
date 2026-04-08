@@ -1,0 +1,354 @@
+---
+title: "Technique 1: Robust Linear Regression - Frank Copula"
+subtitle: "Copula-Based Regionalization Framework (22 Catchment Attributes)"
+author: "Research Team"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    fig_width: 10
+    fig_height: 6
+    dpi: 300
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  fig.width = 10,
+  fig.height = 6,
+  dpi = 300,
+  dev = c("png", "pdf"),
+  comment = "#>"
+)
+
+set.seed(12345)
+```
+
+## 1. Overview
+
+**Technique 1** implements robust linear regression to regionalize copula parameters ($\theta$) to ungauged basins using log-transformed catchment attributes. This implementation employs the **Frank copula**, which exhibits **symmetric dependence with no tail dependence**, making it suitable for modeling moderate dependence throughout the distribution [Nelsen 2006, Joe 2014].
+
+**Frank Copula Characteristics:**
+
+- **Tail Dependence**: No upper or lower tail dependence ($\lambda_U = \lambda_L = 0$)
+- **Symmetry**: Symmetric dependence structure
+- **Parameter Range**: $\theta \in \mathbb{R} \setminus \{0\}$ (typically $\theta > 0$ for positive dependence)
+- **Interpretation**: Models consistent moderate dependence across all quantile levels
+- **Suitability**: Appropriate for transitions exhibiting symmetric dependence without extreme co-occurrence
+
+**Mathematical Framework:**
+
+$$\theta_i = \beta_0 + \sum_{k=1}^{p} \beta_k \ln X_{i,k} + \epsilon_i$$
+
+where $\theta_i$ = Frank copula parameter for basin $i$, $X_{i,k}$ = $k$-th catchment attribute (22 attributes total), $\beta_k$ = regression coefficients, $\epsilon_i$ = residual error.
+
+**Frank Copula Function:**
+
+$$C(u_1, u_2; \theta) = -\frac{1}{\theta} \ln\left(1 + \frac{(e^{-\theta u_1} - 1)(e^{-\theta u_2} - 1)}{e^{-\theta} - 1}\right)$$
+
+**Kendall's Tau Relationship:**
+
+$$\tau = 1 - \frac{4}{\theta} + \frac{4}{\theta^2} \int_0^{\theta} \frac{t}{e^t - 1} dt = 1 - \frac{4}{\theta}[D_1(\theta) - 1]$$
+
+where $D_1(\theta)$ is the Debye function.
+
+## 2. Required Libraries
+
+```{r load-libraries}
+library(dplyr)
+library(tibble)
+library(readr)
+library(stringr)
+library(MASS)
+library(car)
+library(lmtest)
+library(caret)
+```
+
+## 3. Load and Prepare Data
+
+```{r load-data}
+d2f_data <- read_csv("./02_output/Step02_D2F_suitable.csv")
+col_name <- colnames(d2f_data)
+colnames(d2f_data)[col_name == "Basin_ID"] <- "basin_id"
+colnames(d2f_data)[col_name == "theta_frank"] <- "frank_theta"
+colnames(d2f_data)[col_name == "tau"] <- "kendall_tau"
+colnames(d2f_data)[col_name == "n_D2F_pairs"] <- "n_transitions"
+
+catchment_attrs <- read_csv("./02_output/Step03_selected_attibute_catbased.csv")
+catchment_attrs <- catchment_attrs %>% mutate(gauge_id = gsub("hysets_", "", gauge_id))
+
+small_ids <- d2f_data$basin_id
+big_ids <- catchment_attrs$gauge_id
+
+match_df <- do.call(
+  rbind,
+  lapply(seq_along(small_ids), function(i) {
+    hits <- grep(paste0(small_ids[i], "$"), big_ids)
+    if (length(hits) == 0) {
+      return(NULL)
+    }
+    data.frame(
+      small_id = small_ids[i],
+      small_idx = i,
+      big_id = big_ids[hits],
+      big_idx = hits,
+      stringsAsFactors = FALSE
+    )
+  })
+)
+
+catchment_attrs <- catchment_attrs[match_df$big_idx, ]
+
+regression_data <- d2f_data %>%
+  inner_join(
+    catchment_attrs %>% rename(basin_id = gauge_id),
+    by = "basin_id"
+  ) %>%
+  mutate(
+    across(
+      c(area, area_fraction_used_for_aggregation, p_mean, high_prec_dur, high_prec_freq, pet_mm_s07, aet_mm_s02, aridity_ERA5_LAND, seasonality_FAO_PM, cmi_ix_s08, run_mm_syr, gwt_cm_sav, sgr_dk_sav, slt_pc_sav, cly_pc_sav, soc_th_sav, ero_kh_sav, ppd_pk_sav, for_pc_sse, crp_pc_sse, pst_pc_sse, lka_pc_sse, pnv_cl_smj, glc_cl_smj, fec_cl_smj, fmh_cl_smj, tbi_cl_smj, hdi_ix_sav, gdp_ud_sav),
+      list(ln = ~ log(pmax(.x, 0.01)))
+    )
+  )
+
+message("Regression dataset: ", nrow(regression_data), " gauged basins")
+message("Copula family: Frank (symmetric, no tail dependence)")
+```
+
+## 4. Data Preparation
+
+```{r log-transform}
+regression_data_clean <- regression_data %>%
+  dplyr::select(basin_id, frank_theta, ends_with("_ln"))
+
+n <- ncol(regression_data_clean)
+index <- which(is.na(rowSums(regression_data_clean[, 2:n])))
+if (length(index) > 0) {
+  regression_data_clean <- regression_data_clean[-index, ]
+}
+
+X_log <- regression_data_clean %>%
+  dplyr::select(ends_with("_ln")) %>%
+  as.matrix()
+
+y <- regression_data_clean$frank_theta
+
+message("\n--- Response Variable (Frank θ) ---")
+message("Mean: ", round(mean(y, na.rm = TRUE), 3))
+message("Std Dev: ", round(sd(y, na.rm = TRUE), 3))
+message("Range: [", round(min(y, na.rm = TRUE), 3), ", ", round(max(y, na.rm = TRUE), 3), "]")
+message("\nNote: Frank θ > 0 indicates positive dependence")
+message("      Frank θ < 0 indicates negative dependence")
+
+nzv_cols <- caret::nearZeroVar(X_log, saveMetrics = FALSE)
+if (length(nzv_cols) > 0) {
+  X_log <- X_log[, -nzv_cols]
+  message("Removed ", length(nzv_cols), " near-zero variance predictors")
+}
+message("Final predictor count: ", ncol(X_log))
+```
+
+## 5. Robust Linear Regression
+
+```{r robust-regression}
+robust_model <- MASS::rlm(
+  y ~ X_log,
+  method = "M",
+  maxit = 100,
+  acc = 1e-4
+)
+
+coef_summary <- tibble(
+  term = names(robust_model$coefficients),
+  estimate = as.numeric(robust_model$coefficients),
+  std_error = as.numeric(summary(robust_model)$coefficients[, 2]),
+  t_value = as.numeric(summary(robust_model)$coefficients[, 3]),
+  p_value = 2 * (1 - pt(abs(as.numeric(summary(robust_model)$coefficients[, 3])),
+    df = nrow(X_log) - ncol(X_log)
+  ))
+) %>%
+  mutate(
+    ci_lower = estimate - 1.96 * std_error,
+    ci_upper = estimate + 1.96 * std_error
+  )
+
+print(coef_summary)
+```
+
+## 6. Model Diagnostics
+
+```{r diagnostics}
+fitted_values <- fitted(robust_model)
+residuals_model <- residuals(robust_model)
+
+ss_res <- sum(residuals_model^2)
+ss_tot <- sum((y - mean(y))^2)
+r_squared <- 1 - (ss_res / ss_tot)
+rmse <- sqrt(mean(residuals_model^2))
+mae <- mean(abs(residuals_model))
+bias <- mean(residuals_model)
+
+message("\n--- Model Fit Statistics (Frank Copula) ---")
+message("R²: ", round(r_squared, 4))
+message("RMSE: ", round(rmse, 4))
+message("MAE: ", round(mae, 4))
+message("Bias: ", round(bias, 4))
+```
+
+```{r diagnostic-plots, fig.width=12, fig.height=8}
+par(mfrow = c(2, 2), mar = c(4.5, 4.5, 2.5, 1.5), cex.lab = 1.2, cex.axis = 1.1, cex.main = 1.3)
+
+plot(fitted_values, residuals_model,
+  main = "Residuals vs Fitted (Frank Copula)",
+  xlab = expression(paste("Fitted ", theta[Frank])),
+  ylab = "Residuals",
+  pch = 19, col = rgb(0, 0, 0.7, 0.5), cex = 1.2
+)
+grid()
+abline(h = 0, col = "red", lwd = 2, lty = 2)
+loess_fit <- loess(residuals_model ~ fitted_values)
+lines(sort(fitted_values), predict(loess_fit)[order(fitted_values)], col = "blue", lwd = 2)
+
+qqnorm(residuals_model,
+  main = "Normal Q-Q Plot",
+  pch = 19, col = rgb(0, 0, 0.7, 0.5), cex = 1.2,
+  cex.lab = 1.2, cex.axis = 1.1
+)
+grid()
+qqline(residuals_model, col = "red", lwd = 2, lty = 2)
+
+sqrt_abs_resid <- sqrt(abs(residuals_model))
+plot(fitted_values, sqrt_abs_resid,
+  main = "Scale-Location",
+  xlab = expression(paste("Fitted ", theta[Frank])),
+  ylab = expression(sqrt("|Residuals|")),
+  pch = 19, col = rgb(0, 0, 0.7, 0.5), cex = 1.2
+)
+grid()
+loess_fit2 <- loess(sqrt_abs_resid ~ fitted_values)
+lines(sort(fitted_values), predict(loess_fit2)[order(fitted_values)], col = "red", lwd = 2)
+
+plot(y, fitted_values,
+  main = "Observed vs Predicted",
+  xlab = expression(paste("Observed ", theta[Frank])),
+  ylab = expression(paste("Predicted ", theta[Frank])),
+  pch = 19, col = rgb(0, 0, 0.7, 0.5), cex = 1.2
+)
+grid()
+abline(0, 1, col = "red", lwd = 2, lty = 2)
+legend("topleft", legend = paste("R² =", round(r_squared, 3)), bty = "n", cex = 1.2)
+
+par(mfrow = c(1, 1))
+```
+
+## 7. Variance Inflation Factors
+
+```{r vif-check}
+if (ncol(X_log) > 1) {
+  df <- data.frame(y = y, X_log)
+  vif_values <- car::vif(lm(y ~ ., data = df))
+
+  vif_summary <- tibble(
+    predictor = names(vif_values),
+    VIF = as.numeric(vif_values)
+  ) %>%
+    arrange(desc(VIF))
+
+  print(vif_summary)
+  high_vif <- sum(vif_values > 10)
+  message("\nPredictors with VIF > 10: ", high_vif)
+}
+```
+
+## 8. Prediction for Ungauged Basins
+
+```{r predict-ungauged}
+example_ungauged <- colMeans(X_log)
+X_pred <- cbind(1, matrix(example_ungauged, nrow = 1))
+theta_pred <- as.numeric(X_pred %*% robust_model$coefficients)
+
+XtX_inv <- solve(t(cbind(1, X_log)) %*% cbind(1, X_log))
+se_pred <- sqrt(summary(robust_model)$sigma^2 * (1 + diag(X_pred %*% XtX_inv %*% t(X_pred))))
+
+ci_lower <- theta_pred - 1.645 * se_pred
+ci_upper <- theta_pred + 1.645 * se_pred
+
+prediction_result <- tibble(
+  method = "Robust Regression - Frank Copula",
+  frank_theta_predicted = theta_pred,
+  se = se_pred,
+  ci_lower_90pct = ci_lower,
+  ci_upper_90pct = ci_upper,
+  n_attributes = ncol(X_log),
+  copula_family = "Frank (symmetric, no tail dependence)"
+)
+
+print(prediction_result)
+```
+
+## 9. Save Outputs
+
+```{r save-outputs}
+
+saveRDS(robust_model, file = paste0("./02_output/Step4_output/Tech1_RobustReg_Frank_model.RDS"))
+write_csv(coef_summary, file = paste0("./02_output/Step4_output/Tech1_RobustReg_Frank_coefficients.csv"))
+write_csv(prediction_result, file = paste0("./02_output/Step4_output/Tech1_RobustReg_Frank_predictions.csv"))
+
+diagnostics_summary <- tibble(
+  metric = c("R-squared", "RMSE", "MAE", "Bias", "N_basins", "N_attributes"),
+  value = c(r_squared, rmse, mae, bias, nrow(regression_data_clean), ncol(X_log))
+)
+write_csv(diagnostics_summary, file = paste0("./02_output/Step4_output/Tech1_RobustReg_Frank_diagnostics.csv"))
+
+message("\nOutputs saved successfully")
+```
+
+## 10. Comparison with Kendall's Tau
+
+```{r tau-comparison, fig.width=10, fig.height=5}
+if ("kendall_tau" %in% colnames(regression_data)) {
+  tau_data <- regression_data %>%
+    dplyr::select(basin_id, frank_theta, kendall_tau) %>%
+    filter(!is.na(kendall_tau))
+
+  if (nrow(tau_data) > 0) {
+    par(mfrow = c(1, 2), mar = c(4.5, 4.5, 2.5, 1.5), cex.lab = 1.2, cex.axis = 1.1)
+
+    plot(tau_data$kendall_tau, tau_data$frank_theta,
+      main = expression(paste(theta[Frank], " vs Kendall's ", tau)),
+      xlab = "Kendall's τ",
+      ylab = expression(theta[Frank]),
+      pch = 19, col = rgb(0, 0, 0.7, 0.5), cex = 1.2
+    )
+    grid()
+    abline(lm(frank_theta ~ kendall_tau, data = tau_data), col = "red", lwd = 2, lty = 2)
+    cor_val <- cor(tau_data$kendall_tau, tau_data$frank_theta, use = "complete.obs")
+    legend("topleft", legend = paste("r =", round(cor_val, 3)), bty = "n", cex = 1.2)
+
+    plot(y, fitted_values,
+      main = "Model Performance",
+      xlab = expression(paste("Observed ", theta[Frank])),
+      ylab = expression(paste("Predicted ", theta[Frank])),
+      pch = 19, col = rgb(0, 0, 0.7, 0.5), cex = 1.2
+    )
+    grid()
+    abline(0, 1, col = "red", lwd = 2, lty = 2)
+    legend("topleft", legend = paste("R² =", round(r_squared, 3)), bty = "n", cex = 1.2)
+
+    par(mfrow = c(1, 1))
+  }
+}
+```
+
+## 11. Key References
+
+- Nelsen, R.B. (2006). *An Introduction to Copulas* (2nd ed.). Springer.
+- Joe, H. (2014). *Dependence Modeling with Copulas*. CRC Press.
+- Merz, R., & Blöschl, G. (2004). Regionalization of catchment model parameters. *Journal of Hydrology*, 287(1-4), 95-123.
+- Huber, P.J., & Ronchetti, E.M. (2009). *Robust Statistics* (2nd ed.). Wiley.
+- Genest, C., & Favre, A.C. (2007). Everything you always wanted to know about copula modeling. *Journal of Hydrologic Engineering*, 12(4), 347-368.
